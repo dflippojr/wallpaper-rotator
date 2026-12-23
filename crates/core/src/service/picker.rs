@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use anyhow::{anyhow, bail, Context, Result};
 
+use super::hidden::{HiddenPhotos, OnlyHidden};
 use super::names::cache_stem;
 use super::rotation::wallpaper_from;
 use super::Service;
@@ -94,6 +95,11 @@ impl Service {
             ERROR_REST_SECS
         };
         self.resting.insert(source, now() + secs);
+        if e.is::<OnlyHidden>() {
+            self.all_hidden.insert(source);
+        } else {
+            self.all_hidden.remove(&source);
+        }
     }
 
     /// One photo at `size`, from the first source that can give one.
@@ -116,6 +122,8 @@ impl Service {
                         self.rest(source, &e);
                         let note = if net::is_rate_limited(&e) {
                             format!("{} is rate-limited", source.name())
+                        } else if e.is::<OnlyHidden>() {
+                            e.to_string()
                         } else {
                             format!("{} failed", source.name())
                         };
@@ -148,11 +156,12 @@ impl Service {
         used: &mut HashSet<String>,
     ) -> Result<Wallpaper> {
         let mut refilled = false;
+        let mut offered_hidden = false;
         let mut tries = 0;
         loop {
             let best = self.best_queued(source, (width, height), used);
             if !refilled && best.is_none_or(|(_, cover)| cover < GOOD_ENOUGH) {
-                self.refill(source, (width, height))?;
+                offered_hidden = self.refill(source, (width, height))?;
                 refilled = true;
                 continue;
             }
@@ -165,6 +174,9 @@ impl Service {
                     .or_else(|| self.best_queued(source, (width, height), &HashSet::new()))
             });
             let Some((index, _)) = best else {
+                if offered_hidden {
+                    return Err(OnlyHidden(source).into());
+                }
                 bail!("{} had no photos", source.name());
             };
             let candidate = self
@@ -191,6 +203,8 @@ impl Service {
         }
     }
 
+    /// The queued photo that covers `size` best, leaving out the `used` and
+    /// the hidden ones. Every pick goes through here.
     fn best_queued(
         &self,
         source: SourceId,
@@ -198,10 +212,11 @@ impl Service {
         used: &HashSet<String>,
     ) -> Option<(usize, f64)> {
         let queue = self.state.queue.get(&source)?;
+        let hidden = HiddenPhotos::of(&self.state.hidden);
         queue
             .iter()
             .enumerate()
-            .filter(|(_, c)| !used.contains(&c.id))
+            .filter(|(_, c)| !used.contains(&c.id) && !hidden.contains(c))
             .map(|(i, c)| (i, coverage((c.width, c.height), size)))
             .fold(None, |best, (i, cover)| match best {
                 Some((_, b)) if b >= cover => best,
@@ -209,8 +224,9 @@ impl Service {
             })
     }
 
-    /// Asks `source` for a new batch and queues the photos it didn't have.
-    fn refill(&mut self, source: SourceId, (width, height): (u32, u32)) -> Result<()> {
+    /// Asks `source` for a new batch and queues the photos it didn't have,
+    /// without the hidden ones. Returns whether it offered any of those.
+    fn refill(&mut self, source: SourceId, (width, height): (u32, u32)) -> Result<bool> {
         let keys = self.keys();
         // Unsplash topics resolve once and are cached in the state.
         let topic_ids = match source {
@@ -237,6 +253,9 @@ impl Service {
             pexels_pages,
         } = source::batch(source, &request)?;
         self.state.pexels_pages = pexels_pages;
+        let offered = batch.len();
+        let batch = HiddenPhotos::of(&self.state.hidden).without(batch);
+        let offered_hidden = batch.len() < offered;
         let mut fresh: Vec<Candidate> = {
             let queued: HashSet<&str> = self
                 .state
@@ -257,7 +276,7 @@ impl Service {
         let excess = queue.len().saturating_sub(QUEUE_LIMIT);
         queue.drain(..excess);
         self.save_state();
-        Ok(())
+        Ok(offered_hidden)
     }
 
     fn topic_ids(&mut self, key: &str) -> Result<Vec<String>> {

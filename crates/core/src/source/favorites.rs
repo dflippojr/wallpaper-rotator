@@ -46,8 +46,7 @@ pub fn batch(dir: &Path) -> Result<Vec<Candidate>> {
         let (author, link) = credit(stem);
         out.push(Candidate {
             source: SourceId::Favorites,
-            // The whole file name: "a.jpg" and "a.png" are two photos.
-            id: format!("fav-{name}"),
+            id: id_of(name),
             width,
             height,
             author,
@@ -76,6 +75,19 @@ pub fn stem(source: SourceId, author: &str, id: &str) -> String {
         SourceId::Unsplash => format!("{author} - {id}"),
         other => format!("{author} - {}-{id}", other.key()),
     }
+}
+
+/// The candidate id of the file at `name` in the favorites folder: the whole
+/// file name, because "a.jpg" and "a.png" are two photos.
+pub fn id_of(name: &str) -> String {
+    format!("fav-{name}")
+}
+
+/// The source and (safe) id of the photo a favorite's candidate id is a saved
+/// copy of, or `None` for a file the app didn't save.
+pub fn saved_photo(id: &str) -> Option<(SourceId, &str)> {
+    let stem = id.strip_prefix("fav-")?.strip_suffix(".jpg")?;
+    saved_as(stem).map(|(_, source, id)| (source, id))
 }
 
 /// The author and a link back to the photo's page, from a saved file name.

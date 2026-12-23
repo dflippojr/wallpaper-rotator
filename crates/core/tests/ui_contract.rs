@@ -122,6 +122,7 @@ fn live_snapshot() -> Value {
         color: Some("#102030".into()),
         display: Some("Built-in".into()),
         source: "Favorites".into(),
+        from_favorites: true,
     };
     let snapshot = Snapshot {
         current: vec![photo],
@@ -135,6 +136,8 @@ fn live_snapshot() -> Value {
         photographer_note: Some("note".into()),
         next_rotation_at: Some(1),
         favorites_dir: "favorites".into(),
+        hidden_count: 1,
+        last_hidden: Some("live-0".into()),
     };
     serde_json::to_value(snapshot).expect("Snapshot serializes")
 }
@@ -293,4 +296,92 @@ fn save_settings_arguments_match_the_command() {
         taken, sent_as_params,
         "app/src/commands.rs save_settings takes {taken:?}, but ui/app.js sends {sent:?} (Tauri maps camelCase to snake_case)"
     );
+}
+
+/// One command as app.js calls it, or as commands.rs declares it: its name and
+/// its argument names, sorted, in Rust's spelling.
+type Signature = (String, Vec<String>);
+
+/// `accessKey` as Tauri maps it: `access_key`.
+fn snake(camel: &str) -> String {
+    let mut out = String::new();
+    for c in camel.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+/// Every `invoke("name", { ... })` in app.js.
+fn invocations(js: &str) -> Vec<Signature> {
+    let call = "invoke(\"";
+    js.match_indices(call)
+        .map(|(at, _)| {
+            let rest = &js[at + call.len()..];
+            let (name, rest) = rest.split_once('"').expect("end of the command's name");
+            let mut args: Vec<String> = match rest.strip_prefix(", {") {
+                Some(body) => body[..body.find('}').expect("end of the arguments")]
+                    .split(',')
+                    .filter_map(|field| field.split(':').next())
+                    .map(|key| snake(key.trim()))
+                    .filter(|key| !key.is_empty())
+                    .collect(),
+                None => Vec::new(),
+            };
+            args.sort();
+            (name.to_string(), args)
+        })
+        .collect()
+}
+
+/// Every `#[tauri::command]` function in commands.rs.
+fn declared_commands(commands: &str) -> Vec<Signature> {
+    commands
+        .split("#[tauri::command]")
+        .skip(1)
+        .map(|item| {
+            let (_, rest) = item.split_once("fn ").expect("a command is a function");
+            let (name, rest) = rest.split_once('(').expect("its parameters");
+            let parameters = &rest[..rest.find(')').expect("end of the parameters")];
+            // `State<'_, AppState>` has the only comma inside a type.
+            let parameters = parameters.replace("State<'_, AppState>", "State");
+            let mut args: Vec<String> = parameters
+                .split(',')
+                .filter_map(|parameter| parameter.split_once(':'))
+                .filter(|(_, ty)| !["AppHandle", "State"].contains(&ty.trim()))
+                .map(|(name, _)| name.trim().to_string())
+                .collect();
+            args.sort();
+            (name.to_string(), args)
+        })
+        .collect()
+}
+
+/// Every command the popover calls exists, takes the arguments it is sent and
+/// is registered with Tauri. A wrong name or argument would fail only when
+/// the button is clicked in the real app.
+#[test]
+fn every_command_the_popover_calls_is_registered_with_the_same_arguments() {
+    let called = invocations(&repo_file("ui/app.js"));
+    let declared = declared_commands(&repo_file("app/src/commands.rs"));
+    let main = repo_file("app/src/main.rs");
+    for name in ["hide_photo", "undo_hide", "clear_hidden", "next_wallpaper"] {
+        assert!(
+            called.iter().any(|(called, _)| called == name),
+            "found no call to {name} in ui/app.js; this test may no longer read it"
+        );
+    }
+    for (name, args) in &called {
+        let (_, takes) = declared
+            .iter()
+            .find(|(declared, _)| declared == name)
+            .unwrap_or_else(|| panic!("app/src/commands.rs has no command {name}"));
+        assert_eq!(args, takes, "ui/app.js sends {name} other arguments");
+        assert!(
+            main.contains(&format!("commands::{name}")),
+            "app/src/main.rs does not register {name}"
+        );
+    }
 }

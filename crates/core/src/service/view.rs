@@ -28,6 +28,11 @@ pub struct Snapshot {
     pub photographer_note: Option<String>,
     pub next_rotation_at: Option<u64>,
     pub favorites_dir: String,
+    /// How many photos are on the "never show again" list.
+    pub hidden_count: usize,
+    /// The ID of the photo hidden last, while hiding it can be undone. Not
+    /// saved: a restart ends the offer.
+    pub last_hidden: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -47,6 +52,8 @@ pub struct WallpaperView {
     pub display: Option<String>,
     /// Where it came from, for the credit line ("Unsplash", "Bing").
     pub source: String,
+    /// It comes from the favorites folder, so hiding it leaves a file there.
+    pub from_favorites: bool,
 }
 
 /// The source stores its credit links (Unsplash tags them with UTM when
@@ -68,6 +75,7 @@ impl From<&Wallpaper> for WallpaperView {
             color: w.color.clone(),
             display: w.display.as_ref().map(|d| d.name.clone()),
             source: provider(w.source, &w.id).into(),
+            from_favorites: w.source == SourceId::Favorites,
         }
     }
 }

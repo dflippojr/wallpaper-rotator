@@ -45,13 +45,18 @@ nav { display: flex; gap: 6px; }
 }
 .icon:hover, .icon:focus-visible { color: var(--text); background: var(--panel); }
 
-.photo {
+/* The photo takes the height the rows below leave, so a long error shrinks it
+   instead of pushing the footer out of the window. */
+main { height: calc(100% - 50px); display: flex; flex-direction: column; }
+main > * { flex: none; }
+main > .photo {
   position: relative;
-  height: 274px;
+  flex: 1;
+  min-height: 0;
   background: var(--panel);
   overflow: hidden;
 }
-.photo img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.photo img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
 .photo img:not([src]) { visibility: hidden; }
 .empty {
   position: absolute; inset: 0;
@@ -118,6 +123,13 @@ nav { display: flex; gap: 6px; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.status-row { display: flex; align-items: flex-start; margin-right: 14px; }
+.status-row .status { flex: 1; min-width: 0; }
+.status-row .link { margin: 10px 0 0; padding: 0; text-decoration: underline; }
+.hide-row { display: flex; align-items: center; gap: 10px; margin: 7px 14px 0; font-size: 11px; line-height: 16px; color: var(--muted); }
+.hide-row .link { flex: none; margin: 0; padding: 0; text-decoration: underline; }
+.hide-row .link[aria-disabled=true] { opacity: 0.5; cursor: default; }
+.hide-row span { margin-left: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .status.error { color: var(--error); white-space: normal; }
 
 .primary {
@@ -148,7 +160,7 @@ footer {
   display: flex;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px;
+  padding: 10px 14px 12px;
 }
 footer a { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -203,4 +215,8 @@ footer a.plain { pointer-events: none; font-weight: 400; color: var(--muted); }
 .actions .primary { background: var(--accent); }
 .link { display: block; margin: 6px auto 0; background: none; border: 0; color: var(--muted); font-size: 12px; }
 .link:hover { color: var(--text); text-decoration: underline; }
+.link:focus-visible { color: var(--text); outline: 2px solid #7a7a82; outline-offset: 2px; border-radius: 3px; }
+.hidden-photos { display: flex; align-items: center; gap: 12px; margin-top: 8px; font-size: 12px; }
+.hidden-photos span { flex: 1; color: var(--muted); outline: none; }
+.hidden-photos .link { flex: none; margin: 0; padding: 0; text-decoration: underline; }
 .sources .link { margin: 0; padding: 0; justify-self: start; align-self: center; text-align: left; text-decoration: underline; }

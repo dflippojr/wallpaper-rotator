@@ -2,13 +2,18 @@
 //!
 //!   wallpaper-rotator-cli rotate [--dry-run]   rotate now (ROTATOR_SIZE=WxH
 //!                                           overrides the display size)
+//!   wallpaper-rotator-cli hide [--dry-run] [--display N]
+//!                                           never show the current photo again
+//!                                           and rotate; N counts displays from
+//!                                           1, for a photo on each
+//!   wallpaper-rotator-cli clear-hidden      let hidden photos show again
 //!   wallpaper-rotator-cli status   show the current wallpaper and cache size
 //!   wallpaper-rotator-cli cleanup  enforce the cache rules
 //!   wallpaper-rotator-cli displays list displays, their scale and the photo
 //!                                  size (physical pixels) for each
 //!   wallpaper-rotator-cli paths    show where files live
 //!
-//! Don't run `rotate` while the tray app is running; both would manage the
+//! Don't run `rotate`, `hide` or `clear-hidden` while the tray app is running; both would manage the
 //! same cache.
 
 use std::fs;
@@ -33,6 +38,16 @@ fn main() -> Result<()> {
                 _ => bail!("usage: wallpaper-rotator-cli rotate [--dry-run]"),
             };
             rotate(paths, dry_run)
+        }
+        Some("hide") => {
+            let (dry_run, display) = hide_options(&options)?;
+            hide(paths, dry_run, display)
+        }
+        Some("clear-hidden") => {
+            if !options.is_empty() {
+                bail!("usage: wallpaper-rotator-cli clear-hidden");
+            }
+            clear_hidden(paths)
         }
         Some("status") => status(&paths),
         Some("cleanup") => {
@@ -74,12 +89,34 @@ fn main() -> Result<()> {
             println!("favorites: {}", paths.default_favorites_dir.display());
             Ok(())
         }
-        _ => bail!("usage: wallpaper-rotator-cli <rotate|status|cleanup|displays|paths>"),
+        _ => bail!(
+            "usage: wallpaper-rotator-cli <rotate|hide|clear-hidden|status|cleanup|displays|paths>"
+        ),
     }
 }
 
-fn rotate(paths: Paths, dry_run: bool) -> Result<()> {
-    let hooks = Hooks {
+/// Whether to leave the desktop alone, and the display (from 1) if one was
+/// named.
+fn hide_options(options: &[String]) -> Result<(bool, Option<usize>)> {
+    const USAGE: &str = "usage: wallpaper-rotator-cli hide [--dry-run] [--display N]";
+    let (mut dry_run, mut display) = (false, None);
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        match option.as_str() {
+            "--dry-run" => dry_run = true,
+            "--display" => match options.next().and_then(|n| n.parse().ok()) {
+                Some(n) if n > 0 => display = Some(n),
+                _ => bail!(USAGE),
+            },
+            _ => bail!(USAGE),
+        }
+    }
+    Ok((dry_run, display))
+}
+
+/// The worker's hooks here: `dry_run` prints the layout instead of setting it.
+fn hooks(dry_run: bool) -> Hooks {
+    Hooks {
         apply: Box::new(move |layout| {
             if dry_run {
                 println!("would set {layout:?}");
@@ -94,9 +131,52 @@ fn rotate(paths: Paths, dry_run: bool) -> Result<()> {
                 .unwrap_or_default()
         }),
         notify: Box::new(|_| {}),
-    };
-    let mut service = Service::new(paths.clone(), hooks)?;
+    }
+}
+
+fn rotate(paths: Paths, dry_run: bool) -> Result<()> {
+    let mut service = Service::new(paths.clone(), hooks(dry_run))?;
     service.handle(Command::Next(None));
+    report(&service, &paths)
+}
+
+fn hide(paths: Paths, dry_run: bool, display: Option<usize>) -> Result<()> {
+    let mut service = Service::new(paths.clone(), hooks(dry_run))?;
+    let shown = service.snapshot().current;
+    let index = match (display, shown.len()) {
+        (_, 0) => bail!("no wallpaper to hide yet"),
+        (Some(n), count) if n > count => bail!("there is no photo {n}, only {count}"),
+        (Some(n), _) => n - 1,
+        (None, 1) => 0,
+        (None, count) => {
+            bail!("each display has its own photo; name one with --display 1 to {count}")
+        }
+    };
+    let photo = &shown[index];
+    service.handle(Command::Hide {
+        index,
+        id: photo.id.clone(),
+    });
+    println!("hid photo {} by {}", photo.id, photo.author);
+    if photo.from_favorites {
+        println!("its file stays in your favorites folder; rotation skips it");
+    }
+    report(&service, &paths)
+}
+
+fn clear_hidden(paths: Paths) -> Result<()> {
+    let mut service = Service::new(paths, hooks(true))?;
+    let count = service.snapshot().hidden_count;
+    service.handle(Command::ClearHidden);
+    if let Some(error) = service.snapshot().error {
+        bail!(error);
+    }
+    println!("cleared {count} hidden photos");
+    Ok(())
+}
+
+/// Prints what a rotation put on screen, or fails with its error.
+fn report(service: &Service, paths: &Paths) -> Result<()> {
     let snap = service.snapshot();
     if let Some(error) = snap.error {
         bail!(error);
@@ -108,7 +188,7 @@ fn rotate(paths: Paths, dry_run: bool) -> Result<()> {
             w.id, w.author, w.photo_url
         );
     }
-    status(&paths)
+    status(paths)
 }
 
 fn size_from_env() -> Option<Vec<Display>> {
@@ -149,6 +229,9 @@ fn status(paths: &Paths) -> Result<()> {
     }
     for w in state.next.iter().flat_map(|set| &set.photos) {
         println!("next:    {}", describe(w));
+    }
+    if !state.hidden.is_empty() {
+        println!("hidden:  {}", state.hidden.len());
     }
     let (count, bytes) = fs::read_dir(&paths.images_dir)
         .map(|entries| {

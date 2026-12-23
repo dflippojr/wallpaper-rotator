@@ -5,11 +5,11 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
-use super::names::safe_name;
+use super::hidden::saved_name;
 use super::Service;
 use crate::config::{Config, Unparseable};
 use crate::paths::Paths;
-use crate::source::{favorites, SourceId};
+use crate::source::SourceId;
 use crate::store::Wallpaper;
 
 /// Where "Save to favorites" copies photos: the folder the config names, or
@@ -64,12 +64,7 @@ impl Service {
         fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
         let mut saved = Vec::new();
         for photo in photos {
-            let stem = favorites::stem(
-                photo.source,
-                &safe_name(&photo.author),
-                &safe_name(&photo.id),
-            );
-            let dest = dir.join(format!("{stem}.jpg"));
+            let dest = dir.join(saved_name(photo.source, &photo.author, &photo.id));
             if !dest.exists() {
                 fs::copy(&photo.file, &dest).context("could not copy the wallpaper")?;
             }

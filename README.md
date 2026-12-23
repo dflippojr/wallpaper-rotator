@@ -12,6 +12,7 @@ Other rotators save every photo they cycle through. This one keeps only the wall
 - Every photo is cropped to your screen's resolution instead of keeping the multi-MB original.
 - Optional different photo on each display, each downloaded and cropped to that display's own physical pixels (its logical size times its scale factor, so a Retina panel and a 1x external monitor each get a sharp photo of their own shape). With it off, one photo covers every display: it is sized to the widest width and the tallest height of any display, in physical pixels, and each display crops it to fill. The popover's refresh button then changes only the display you're viewing; the tray menu's "Next wallpaper" and the schedule change them all.
 - Tray popover: preview, location, next, save to favorites, open the favorites folder (also in Settings beside "My favorites"), photographer credit, settings.
+- **Never show this again:** one click in the popover replaces the photo on screen (only the display you're viewing) and keeps that photo from ever being picked again, with Undo until the popover closes. Files in your favorites folder are never deleted; rotation just skips them. Settings → Rotation shows how many photos are hidden and clears the list.
 - Starts at login (release builds).
 
 ## Setup
@@ -41,6 +42,7 @@ How the mix works:
 - Each photo comes from a randomly picked ticked source.
 - Each source's answer is a batch (up to 30 for Unsplash), kept in a queue, so most rotations need no search request. Unsplash's required download report still counts.
 - A source that fails rests for 10 minutes, or 20 after a rate limit, and the popover says what filled in, for example "Unsplash is rate-limited, so this one is from Pexels".
+- Photos you hid are skipped in every batch. The list holds the last 2,000, by source and photo ID; a photo and the copy "Save to Favorites" made of it count as one. A source that offers only hidden photos rests for 10 minutes like one that failed.
 - If every ticked source is resting, your favorites fill in, even if they aren't ticked.
 
 ## Install
@@ -183,7 +185,7 @@ Before opening a PR, run the same checks CI runs: `scripts/check.sh` (or `script
 
 For an installable bundle (`.app`/`.dmg`, `.msi`, `.deb`), install the Tauri CLI (`cargo install tauri-cli --version "^2"`) and run `cargo tauri build` inside `app/`.
 
-The headless CLI is handy for testing: `cargo run -p rotator-core --bin wallpaper-rotator-cli -- rotate` (also `status`, `cleanup`, `displays`, `paths`). Use `rotate --dry-run` to print `would set <layout>` instead of applying the desktop wallpaper; it still fetches photos and updates the state and cache. `ROTATOR_SIZE=320x200` overrides the detected display size. Set `WALLPAPER_ROTATOR_HOME` to a separate root to keep the CLI and tray app's config, state, log, images and default favorites there (`paths` prints all five paths). Don't run `rotate`, including a dry run, while the tray app manages the same root.
+The headless CLI is handy for testing: `cargo run -p rotator-core --bin wallpaper-rotator-cli -- rotate` (also `hide`, `clear-hidden`, `status`, `cleanup`, `displays`, `paths`). `hide` never shows the current photo again and rotates; with a photo on each display, name one with `--display N`. `clear-hidden` empties the list. Use `rotate --dry-run` or `hide --dry-run` to print `would set <layout>` instead of applying the desktop wallpaper; it still fetches photos and updates the state and cache. `ROTATOR_SIZE=320x200` overrides the detected display size. Set `WALLPAPER_ROTATOR_HOME` to a separate root to keep the CLI and tray app's config, state, log, images and default favorites there (`paths` prints all five paths). Don't run `rotate`, `hide` (including dry runs) or `clear-hidden` while the tray app manages the same root.
 
 ### Popover and real-app checks
 

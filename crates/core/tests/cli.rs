@@ -54,7 +54,7 @@ impl Cli {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        if args.first() == Some(&"rotate") {
+        if matches!(args.first(), Some(&"rotate" | &"hide")) {
             assert!(
                 args.contains(&"--dry-run"),
                 "tests must never apply a wallpaper"
@@ -203,6 +203,92 @@ fn second_rotate_uses_prefetch_and_removes_the_old_file() {
     cli.assert_cache_and_originals();
 }
 
+/// The whole path (#105): hide the photo on screen, never see it again in
+/// this or a later run, then clear the list and see it come back.
+#[test]
+fn hide_skips_the_photo_until_the_list_is_cleared() {
+    let cli = Cli::new(vec![SourceId::Favorites]);
+    cli.rotate();
+    let hidden = cli.state().current.unwrap().photos[0].clone();
+
+    let output = cli.ok(&["hide", "--dry-run"]);
+
+    assert!(output.contains("would set "), "{output}");
+    assert!(
+        output.contains(&format!("hid photo {} by {}", hidden.id, hidden.author)),
+        "{output}"
+    );
+    assert!(
+        output.contains("its file stays in your favorites folder; rotation skips it"),
+        "{output}"
+    );
+    assert!(cli.ok(&["status"]).contains("hidden:  1\n"));
+    assert!(!hidden.file.exists(), "the hidden photo left the cache");
+    cli.assert_cache_and_originals();
+
+    // Each command is a new process, so the list survives restarts. With two
+    // photos left, every rotation would otherwise have to reuse a third.
+    let shown_or_next = |cli: &Cli| -> Vec<String> {
+        let state = cli.state();
+        [state.current, state.next]
+            .into_iter()
+            .flatten()
+            .flat_map(|set| set.photos)
+            .map(|w| w.id)
+            .collect()
+    };
+    assert!(!shown_or_next(&cli).contains(&hidden.id));
+    for _ in 0..4 {
+        cli.rotate();
+        assert!(!shown_or_next(&cli).contains(&hidden.id));
+    }
+
+    assert_eq!(cli.ok(&["clear-hidden"]), "cleared 1 hidden photos\n");
+    assert!(!cli.ok(&["status"]).contains("hidden:"));
+    let back = (0..4).any(|_| {
+        cli.rotate();
+        shown_or_next(&cli).contains(&hidden.id)
+    });
+    assert!(back, "three photos in turn include the one shown again");
+    cli.assert_cache_and_originals();
+}
+
+#[test]
+fn hide_and_clear_hidden_explain_what_they_cannot_do() {
+    let cli = Cli::new(vec![SourceId::Favorites]);
+    let error = |args: &[&str]| {
+        let output = cli.run(args);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert!(error(&["hide", "--dry-run"]).contains("no wallpaper to hide yet"));
+    cli.rotate();
+    for args in [
+        &["hide", "--dry-run", "--unknown"][..],
+        &["hide", "--dry-run", "--display"][..],
+        &["hide", "--dry-run", "--display", "0"][..],
+    ] {
+        assert!(error(args).contains("usage: wallpaper-rotator-cli hide"));
+    }
+    let message = error(&["hide", "--dry-run", "--display", "2"]);
+    assert!(message.contains("there is no photo 2, only 1"), "{message}");
+    assert!(error(&["clear-hidden", "all"]).contains("usage: wallpaper-rotator-cli clear-hidden"));
+    assert!(cli.state().hidden.is_empty());
+
+    // Hiding every photo: each is hidden, and the last one has no successor.
+    cli.ok(&["hide", "--dry-run"]);
+    cli.ok(&["hide", "--dry-run", "--display", "1"]);
+    let message = error(&["hide", "--dry-run"]);
+    assert!(
+        message.contains("Favorites offered only photos you've hidden"),
+        "{message}"
+    );
+    assert_eq!(cli.state().hidden.len(), 3);
+    for (path, bytes) in &cli.originals {
+        assert_eq!(&fs::read(path).unwrap(), bytes);
+    }
+}
+
 #[test]
 fn cleanup_removes_strays_and_preserves_current() {
     let cli = Cli::new(vec![SourceId::Favorites]);
@@ -308,7 +394,7 @@ fn missing_or_unknown_subcommand_prints_usage_and_fails() {
             error.contains(if args.first() == Some(&"rotate") {
                 "usage: wallpaper-rotator-cli rotate [--dry-run]"
             } else {
-                "usage: wallpaper-rotator-cli <rotate|status|cleanup|displays|paths>"
+                "usage: wallpaper-rotator-cli <rotate|hide|clear-hidden|status|cleanup|displays|paths>"
             }),
             "{error}"
         );
