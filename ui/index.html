@@ -33,11 +33,18 @@
       </div>
     </div>
 
-    <p class="status" id="status" role="status" aria-live="polite"></p>
+    <div class="status-row">
+      <p class="status" id="status" role="status" aria-live="polite"></p>
+      <button id="btn-undo" class="link" hidden>Undo</button>
+    </div>
 
     <div class="favorite-row">
       <button id="btn-favorite" class="primary">Save to Favorites</button>
       <button id="btn-folder" class="secondary">Open favorites folder</button>
+    </div>
+    <div class="hide-row">
+      <button id="btn-hide" class="link">Never show this again</button>
+      <span id="hide-hint" hidden>Its file stays; rotation will skip it.</span>
     </div>
 
     <footer>
@@ -117,6 +124,15 @@
     <div class="checks">
       <label class="check"><input id="f-paused" type="checkbox"> Pause rotation</label>
       <label class="check"><input id="f-login" type="checkbox"> Start at login</label>
+    </div>
+    <div class="hidden-photos" id="hidden-photos">
+      <span id="hidden-count" role="status" tabindex="-1"></span>
+      <button type="button" id="btn-clear-hidden" class="link">Clear hidden photos</button>
+    </div>
+    <div class="hidden-photos" id="hidden-confirm" role="group" aria-labelledby="hidden-question" hidden>
+      <span id="hidden-question"></span>
+      <button type="button" id="btn-clear-yes" class="link">Clear list</button>
+      <button type="button" id="btn-clear-no" class="link">Keep hidden</button>
     </div>
     </section>
     <p class="hint error" id="settings-error" role="alert"></p>

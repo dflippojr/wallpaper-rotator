@@ -715,14 +715,21 @@ fn pause_and_resume_persist_and_show_in_the_snapshot() {
 }
 
 /// Every command, for the test below. A new variant makes the match fail to
-/// compile, which points whoever adds it here; add it to `all` too.
-fn every_command() -> Vec<Command> {
+/// compile, which points whoever adds it here; add it to `all` too. `shown`
+/// is the ID of the photo on screen.
+fn every_command(shown: &str) -> Vec<Command> {
     let all = vec![
         Command::Tick,
         Command::Next(None),
         Command::Next(Some(0)),
         Command::Favorite(None),
         Command::Favorite(Some(0)),
+        Command::Hide {
+            index: 0,
+            id: shown.into(),
+        },
+        Command::UndoHide { id: shown.into() },
+        Command::ClearHidden,
         Command::Reload,
         Command::SetPaused(true),
         Command::SetPaused(false),
@@ -732,6 +739,9 @@ fn every_command() -> Vec<Command> {
         match command {
             Command::Next(_)
             | Command::Favorite(_)
+            | Command::Hide { .. }
+            | Command::UndoHide { .. }
+            | Command::ClearHidden
             | Command::Reload
             | Command::SetPaused(_)
             | Command::Tick
@@ -747,10 +757,12 @@ fn every_command() -> Vec<Command> {
 /// just before it is handled is still on disk afterwards.
 #[test]
 fn no_command_overwrites_settings_saved_while_it_was_queued() {
-    for command in every_command() {
+    for i in 0..every_command("").len() {
         let mut w = World::new(config(&[SourceId::Unsplash]), vec![screen("1", 160, 90)]);
-        // A photo on screen, so Favorite and per-display Next have work to do.
-        w.run(Command::Next(None));
+        // A photo on screen, so Favorite, Hide and per-display Next have work
+        // to do.
+        let shown = w.run(Command::Next(None)).current[0].id.clone();
+        let command = every_command(&shown).swap_remove(i);
 
         let mut saved = Config::load_or_create(&w.paths.config_file).unwrap();
         saved.query = "saved while queued".into();
@@ -1485,4 +1497,351 @@ fn one_photo_for_every_display_covers_the_widest_and_tallest() {
         "the widest width and the tallest height of any display"
     );
     assert_eq!(current.layout(), Layout::Same(photo.file.clone()));
+}
+
+// ---- Never show this again (#105) ----
+
+/// Hides the photo at `index`, as the popover does.
+fn hide(w: &mut World, index: usize) -> (String, rotator_core::service::Snapshot) {
+    let id = w.svc.snapshot().current[index].id.clone();
+    let snap = w.run(Command::Hide {
+        index,
+        id: id.clone(),
+    });
+    (id, snap)
+}
+
+/// Every photo ID on screen or prefetched, from the saved state.
+fn chosen(w: &World) -> Vec<String> {
+    let state = w.state();
+    [state.current, state.next]
+        .into_iter()
+        .flatten()
+        .flat_map(|set| set.photos)
+        .map(|p| p.id)
+        .collect()
+}
+
+/// The files of the current and prefetched sets, sorted: all the cache may hold.
+fn kept(w: &World) -> Vec<std::path::PathBuf> {
+    let state = w.state();
+    let mut files: Vec<_> = [&state.current, &state.next]
+        .into_iter()
+        .flatten()
+        .flat_map(|set| set.files().map(Path::to_path_buf))
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Each photo ID reported to Unsplash as downloaded.
+fn reported(w: &World) -> Vec<String> {
+    w.api
+        .to(Route::UnsplashDownload)
+        .iter()
+        .map(|r| r.path.split('/').nth(2).unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn a_hidden_photo_is_replaced_and_never_picked_again_even_after_a_restart() {
+    let mut w = World::new(config(&[SourceId::Unsplash]), vec![screen("1", 160, 90)]);
+    let first = w.run(Command::Next(None)).current[0].id.clone();
+    let mut shown = vec![first.clone()];
+
+    let (hidden, snap) = hide(&mut w, 0);
+
+    assert_eq!(hidden, first);
+    assert_eq!(snap.error, None);
+    assert_ne!(snap.current[0].id, hidden, "it moved on");
+    assert_eq!(snap.hidden_count, 1);
+    assert_eq!(snap.last_hidden.as_deref(), Some(hidden.as_str()));
+    shown.push(snap.current[0].id.clone());
+    let state = w.state();
+    assert_eq!(
+        (state.hidden[0].source, state.hidden[0].id.as_str()),
+        (SourceId::Unsplash, hidden.as_str())
+    );
+    assert!(state.next.is_some(), "the next photo is prefetched");
+    assert_eq!(w.cached_files(), kept(&w), "only current and next stay");
+
+    // Photos that went on screen are reported; no others are.
+    assert_eq!(reported(&w), shown);
+
+    // The stub answers every request with the same few photos, so each new
+    // batch offers the hidden one again.
+    let mut w = w.restart();
+    assert_eq!(w.svc.snapshot().hidden_count, 1);
+    assert_eq!(w.svc.snapshot().last_hidden, None, "Undo ends with the app");
+    for _ in 0..8 {
+        let snap = w.run(Command::Next(None));
+        assert_eq!(snap.error, None);
+        assert!(!chosen(&w).contains(&hidden));
+        assert!(w
+            .state()
+            .queue
+            .values()
+            .flatten()
+            .all(|candidate| candidate.id != hidden));
+    }
+    assert!(
+        !w.api.to(Route::UnsplashRandom).is_empty(),
+        "a new batch was asked for"
+    );
+    assert!(
+        !reported(&w).contains(&hidden),
+        "never set, so not reported"
+    );
+}
+
+#[test]
+fn undo_takes_only_the_last_hidden_photo_off_the_list() {
+    let mut w = World::new(config(&[SourceId::Favorites]), vec![screen("1", 160, 90)]);
+    w.add_favorites(&["a.png", "b.png", "c.png", "d.png"]);
+    w.run(Command::Next(None));
+    let (first, _) = hide(&mut w, 0);
+    let (second, snap) = hide(&mut w, 0);
+    let on_screen = snap.current[0].id.clone();
+    assert_eq!(snap.last_hidden.as_deref(), Some(second.as_str()));
+
+    // Undo for a photo that isn't the last one hidden does nothing.
+    let snap = w.run(Command::UndoHide { id: first.clone() });
+    assert_eq!(snap.hidden_count, 2);
+
+    let snap = w.run(Command::UndoHide { id: second.clone() });
+    assert_eq!(snap.hidden_count, 1);
+    assert_eq!(snap.last_hidden, None);
+    assert_eq!(snap.current[0].id, on_screen, "the wallpaper stays");
+    assert_eq!(w.state().hidden[0].id, first);
+    // A second Undo has nothing left to undo.
+    let snap = w.run(Command::UndoHide { id: second.clone() });
+    assert_eq!(snap.hidden_count, 1);
+
+    let back = (0..6).any(|_| w.run(Command::Next(None)).current[0].id == second);
+    assert!(back, "the undone photo can be picked again");
+    assert!(!chosen(&w).contains(&first));
+}
+
+#[test]
+fn hiding_on_one_display_changes_only_that_display() {
+    let screens = vec![screen("1", 160, 90), screen("2", 160, 90)];
+    let mut w = World::new(
+        Config {
+            per_display: true,
+            ..config(&[SourceId::Favorites])
+        },
+        screens.clone(),
+    );
+    w.add_favorites(&["a.png", "b.png", "c.png", "d.png", "e.png", "f.png"]);
+    w.run(Command::Next(None));
+    let before = w.state();
+
+    let (hidden, snap) = hide(&mut w, 1);
+
+    assert_eq!(snap.error, None);
+    let after = w.state();
+    let (old, new) = (before.current.unwrap(), after.current.unwrap());
+    assert_eq!(new.photos[0], old.photos[0], "the other display keeps its");
+    assert_ne!(new.photos[1].id, hidden);
+    assert_eq!(new.photos[1].display, old.photos[1].display);
+    assert_eq!(after.last_rotated, before.last_rotated, "same schedule");
+    assert!(after.next.unwrap().fits(&screens, true), "whole again");
+    assert_eq!(w.cached_files(), kept(&w));
+}
+
+/// With as few photos as displays, the prefetched set repeats the ones on
+/// screen, so the photo being hidden is also prefetched.
+#[test]
+fn a_prefetched_copy_of_the_hidden_photo_is_dropped_and_replaced() {
+    let mut w = World::new(config(&[SourceId::Favorites]), vec![screen("1", 160, 90)]);
+    w.add_favorites(&["a.png"]);
+    let snap = w.run(Command::Next(None));
+    let only = snap.current[0].id.clone();
+    assert_eq!(chosen(&w), [only.clone(), only.clone()], "prefetched too");
+    w.add_favorites(&["b.png", "c.png"]);
+
+    let (hidden, snap) = hide(&mut w, 0);
+
+    assert_eq!(hidden, only);
+    assert_eq!(snap.error, None);
+    let chosen_now = chosen(&w);
+    assert_eq!(chosen_now.len(), 2, "a replacement is prefetched");
+    assert!(!chosen_now.contains(&hidden), "{chosen_now:?}");
+    assert_eq!(w.cached_files(), kept(&w));
+
+    // Per display, only the hidden photo's slot is refilled.
+    let screens = vec![screen("1", 160, 90), screen("2", 160, 90)];
+    let mut w = World::new(
+        Config {
+            per_display: true,
+            ..config(&[SourceId::Favorites])
+        },
+        screens.clone(),
+    );
+    w.add_favorites(&["a.png", "b.png"]);
+    w.run(Command::Next(None));
+    assert!(chosen(&w)[2..].contains(&chosen(&w)[0]), "prefetched too");
+    w.add_favorites(&["c.png", "d.png"]);
+    let (hidden, snap) = hide(&mut w, 0);
+    assert_eq!(snap.error, None);
+    assert!(!chosen(&w).contains(&hidden), "{:?}", chosen(&w));
+    assert!(w.state().next.unwrap().fits(&screens, true));
+    assert_eq!(w.cached_files(), kept(&w));
+}
+
+/// AC5: a source whose every photo is hidden counts as one with nothing new.
+/// It is asked once, then rests while the other ticked source fills in.
+#[test]
+fn a_source_that_returns_only_hidden_photos_is_not_asked_in_a_loop() {
+    // Hide everything the stub's Wallhaven offers, one photo at a time.
+    let mut w = World::new(config(&[SourceId::Wallhaven]), vec![screen("1", 160, 90)]);
+    w.run(Command::Next(None));
+    for _ in 0..20 {
+        if hide(&mut w, 0).1.error.is_some() {
+            break;
+        }
+    }
+    let error = w.svc.snapshot().error.expect("nothing is left to show");
+    assert!(
+        error.contains("Wallhaven offered only photos you've hidden"),
+        "{error}"
+    );
+    assert_eq!(w.cached_files(), kept(&w));
+    let hidden: HashSet<String> = w.state().hidden.into_iter().map(|h| h.id).collect();
+    assert!(hidden.len() > 1);
+
+    // Alone, it rests: more rotations and ticks send nothing.
+    let asked = w.api.requests().len();
+    for _ in 0..5 {
+        w.run(Command::Next(None));
+        w.run(Command::Tick);
+    }
+    assert_eq!(w.api.requests().len(), asked, "no requests while resting");
+
+    // With Pexels ticked too, Pexels fills in.
+    let before = w.api.to(Route::WallhavenSearch).len();
+    w.configure(|c| c.sources = vec![SourceId::Wallhaven, SourceId::Pexels]);
+    for _ in 0..12 {
+        let snap = w.run(Command::Next(None));
+        assert_eq!(snap.error, None);
+        assert_eq!(snap.current[0].source, "Pexels");
+    }
+    let searches = w.api.to(Route::WallhavenSearch).len() - before;
+    assert_eq!(searches, 1, "one search, then it rests");
+    assert!(chosen(&w).iter().all(|id| !hidden.contains(id)));
+
+    // Clearing the list ends the rest that only the list had caused.
+    let snap = w.run(Command::ClearHidden);
+    assert_eq!((snap.hidden_count, snap.last_hidden), (0, None));
+    assert!(w.state().hidden.is_empty(), "and it is saved");
+    let back = (0..12).any(|_| w.run(Command::Next(None)).current[0].source == "Wallhaven");
+    assert!(back, "Wallhaven is asked again");
+}
+
+#[test]
+fn a_photo_is_hidden_even_when_nothing_can_replace_it() {
+    let mut w = World::new(config(&[SourceId::Favorites]), vec![screen("1", 160, 90)]);
+    w.add_favorites(&["a.png"]);
+    w.run(Command::Next(None));
+
+    let (hidden, snap) = hide(&mut w, 0);
+
+    assert!(snap.error.unwrap().contains("photos you've hidden"));
+    assert_eq!(snap.last_hidden.as_deref(), Some(hidden.as_str()));
+    assert_eq!(w.state().hidden.len(), 1, "saved before the rotation");
+    assert_eq!(w.state().next, None);
+    assert_eq!(w.cached_files(), kept(&w), "only the one still on screen");
+
+    // Undo works, and rotation with it, without waiting for a rest to end.
+    let snap = w.run(Command::UndoHide { id: hidden.clone() });
+    assert_eq!((snap.error, snap.hidden_count), (None, 0));
+    let snap = w.run(Command::Next(None));
+    assert_eq!(snap.error, None);
+    assert_eq!(snap.current[0].id, hidden);
+}
+
+/// The popover names the photo it shows. If a rotation got in first, the new
+/// photo must not be hidden in its place.
+#[test]
+fn a_photo_that_is_no_longer_on_screen_is_not_hidden() {
+    let mut w = World::new(config(&[SourceId::Favorites]), vec![screen("1", 160, 90)]);
+    w.add_favorites(&["a.png", "b.png", "c.png"]);
+    let old = w.run(Command::Next(None)).current[0].id.clone();
+    let new = w.run(Command::Next(None)).current[0].id.clone();
+    let applies = w.applied().len();
+    for (index, id) in [(0, old), (3, new.clone())] {
+        let snap = w.run(Command::Hide { index, id });
+        assert_eq!((snap.hidden_count, snap.error), (0, None));
+        assert!(snap.notice.unwrap().contains("nothing was hidden"));
+        assert_eq!(snap.current[0].id, new);
+    }
+    assert_eq!(w.applied().len(), applies);
+}
+
+#[test]
+fn hiding_a_favorite_keeps_its_file_and_says_so() {
+    let mut w = World::new(config(&[SourceId::Favorites]), vec![screen("1", 160, 90)]);
+    w.add_favorites(&["a.png", "b.png", "c.png"]);
+    let files = || -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut all: Vec<_> = fs::read_dir(w.favorites_dir())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| (p.clone(), fs::read(p).unwrap()))
+            .collect();
+        all.sort();
+        all
+    };
+    let before = files();
+    let dir = w.favorites_dir();
+    assert!(w.run(Command::Next(None)).current[0].from_favorites);
+
+    let (_, snap) = hide(&mut w, 0);
+
+    assert_eq!(
+        snap.notice.as_deref(),
+        Some("Hidden. The file stays in your favorites.")
+    );
+    let after: Vec<_> = before
+        .iter()
+        .map(|(p, _)| (p.clone(), fs::read(p).unwrap()))
+        .collect();
+    assert_eq!(after, before);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 3);
+}
+
+/// Saving a photo to favorites makes a copy with another ID. Hiding either
+/// one covers the other, or the photo would come back from the other source.
+#[test]
+fn a_photo_and_its_copy_in_favorites_are_hidden_together() {
+    // Hide the original: the copy is skipped, and stays in the folder.
+    let mut w = World::new(config(&[SourceId::Wallhaven]), vec![screen("1", 160, 90)]);
+    w.run(Command::Next(None));
+    w.run(Command::Favorite(Some(0)));
+    let copy = fs::read_dir(w.favorites_dir())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let copy_id = format!("fav-{}", copy.file_name().to_str().unwrap());
+    w.add_favorites(&["own.png"]);
+    let (original, _) = hide(&mut w, 0);
+    w.configure(|c| c.sources = vec![SourceId::Favorites]);
+    for _ in 0..4 {
+        w.run(Command::Next(None));
+        assert!(!chosen(&w).contains(&copy_id));
+    }
+    assert!(copy.path().exists());
+
+    // Hide the copy instead: the original is skipped.
+    w.run(Command::ClearHidden);
+    while w.svc.snapshot().current[0].id != copy_id {
+        w.run(Command::Next(None));
+    }
+    hide(&mut w, 0);
+    w.configure(|c| c.sources = vec![SourceId::Wallhaven]);
+    for _ in 0..8 {
+        w.run(Command::Next(None));
+        assert!(!chosen(&w).contains(&original));
+    }
 }

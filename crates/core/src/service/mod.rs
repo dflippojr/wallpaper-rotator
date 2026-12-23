@@ -18,6 +18,7 @@
 //! fill in.
 
 mod favorites;
+mod hidden;
 mod names;
 mod picker;
 mod rotation;
@@ -28,7 +29,7 @@ mod view;
 pub use favorites::favorites_folder;
 pub use view::{Settings, Snapshot, WallpaperView};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::thread;
@@ -41,7 +42,7 @@ use crate::config::{Config, Keys, Unparseable};
 use crate::net::Http;
 use crate::paths::Paths;
 use crate::source::{unsplash, SourceId};
-use crate::store::{Set, State};
+use crate::store::{HiddenPhoto, Set, State};
 use crate::wallpaper::{Display, Layout};
 use crate::{log, net, now, store};
 
@@ -57,6 +58,20 @@ pub enum Command {
     /// Copy a current photo (by position) or all of them into the
     /// favorites folder.
     Favorite(Option<usize>),
+    /// Never show the current photo at this position again, and replace it as
+    /// `Next` does. The ID says which photo was meant: if another one is there
+    /// by the time this is handled, nothing is hidden.
+    Hide {
+        index: usize,
+        id: String,
+    },
+    /// Take the photo with this ID off the hidden list, if it was the last
+    /// one hidden.
+    UndoHide {
+        id: String,
+    },
+    /// Empty the hidden list.
+    ClearHidden,
     /// Re-read the config file (after the settings screen saves it).
     Reload,
     SetPaused(bool),
@@ -96,6 +111,11 @@ pub struct Service {
     prefetch_over_cap: Option<Vec<Display>>,
     /// Sources resting after an error, until this time.
     resting: HashMap<SourceId, u64>,
+    /// The resting sources that had offered only hidden photos. They needn't
+    /// rest once a photo leaves the hidden list.
+    all_hidden: HashSet<SourceId>,
+    /// The photo hidden last, until that is undone or the list is cleared.
+    last_hidden: Option<HiddenPhoto>,
     rng: u64,
     /// Whether `UNSPLASH_ACCESS_KEY` and `PEXELS_API_KEY` win over the
     /// config's keys.
@@ -142,6 +162,8 @@ impl Service {
             last_failed_fetch: 0,
             prefetch_over_cap: None,
             resting: HashMap::new(),
+            all_hidden: HashSet::new(),
+            last_hidden: None,
             rng: seed | 1,
             env_keys,
             on_fallback_defaults: broken.is_some(),
@@ -206,6 +228,15 @@ impl Service {
                 }
                 self.publish();
             }
+            Command::Hide { index, id } => self.hide(index, &id),
+            Command::UndoHide { id } => {
+                self.undo_hide(&id);
+                self.publish();
+            }
+            Command::ClearHidden => {
+                self.clear_hidden();
+                self.publish();
+            }
             Command::Reload => {
                 self.notice = None;
                 self.reload();
@@ -261,6 +292,8 @@ impl Service {
             ),
             next_rotation_at,
             favorites_dir: self.favorites_dir().display().to_string(),
+            hidden_count: self.state.hidden.len(),
+            last_hidden: self.last_hidden.as_ref().map(|h| h.id.clone()),
         }
     }
 
@@ -311,6 +344,7 @@ impl Service {
                     self.state.pexels_pages = None;
                     self.last_failed_fetch = 0;
                     self.resting.clear();
+                    self.all_hidden.clear();
                     self.prefetch_over_cap = None;
                 }
                 if config.cache_cap_mb != self.config.cache_cap_mb {
@@ -319,6 +353,7 @@ impl Service {
                 if config.keys(self.env_keys) != self.keys() {
                     self.last_failed_fetch = 0;
                     self.resting.clear();
+                    self.all_hidden.clear();
                 }
                 self.config = config;
                 self.on_fallback_defaults = false;

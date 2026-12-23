@@ -36,6 +36,12 @@ pub fn favorites_folder(paths: &Paths) -> Result<PathBuf> {
     fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
     Ok(dir)
 }
+/// The file name "Save to favorites" gives a photo.
+pub(super) fn saved_name(source: SourceId, author: &str, id: &str) -> String {
+    let stem = favorites::stem(source, &safe_name(author), &safe_name(id));
+    format!("{stem}.jpg")
+}
+
 impl Service {
     pub(super) fn favorites_dir(&self) -> PathBuf {
         favorites_dir_in(&self.config, &self.paths)
@@ -64,12 +70,7 @@ impl Service {
         fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
         let mut saved = Vec::new();
         for photo in photos {
-            let stem = favorites::stem(
-                photo.source,
-                &safe_name(&photo.author),
-                &safe_name(&photo.id),
-            );
-            let dest = dir.join(format!("{stem}.jpg"));
+            let dest = dir.join(saved_name(photo.source, &photo.author, &photo.id));
             if !dest.exists() {
                 fs::copy(&photo.file, &dest).context("could not copy the wallpaper")?;
             }

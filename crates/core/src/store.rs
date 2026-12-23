@@ -116,6 +116,18 @@ pub fn covering(displays: &[Display]) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
+/// Hidden photos the state remembers; the oldest go first. A limit, so the
+/// saved state can't grow for ever.
+pub const HIDDEN_LIMIT: usize = 2000;
+
+/// A photo the user asked never to see again. Only its identity is kept,
+/// never its image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenPhoto {
+    pub source: SourceId,
+    pub id: String,
+}
+
 /// What the app remembers between runs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -133,6 +145,9 @@ pub struct State {
     pub queue: BTreeMap<SourceId, Vec<Candidate>>,
     /// How many result pages the last Pexels search had.
     pub pexels_pages: Option<u64>,
+    /// Photos never to show again, oldest first, at most [`HIDDEN_LIMIT`].
+    /// Add to it with [`State::hide`].
+    pub hidden: Vec<HiddenPhoto>,
     /// The saved state was lost (`state.json` couldn't be read or parsed),
     /// so nothing says which cached image the desktop shows. Cleanup deletes
     /// nothing until a newly fetched photo is on screen. Saved, so a restart
@@ -159,6 +174,15 @@ impl State {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(_) => lost,
         }
+    }
+
+    /// Adds a photo to the hidden list as its newest entry, dropping the
+    /// oldest ones over the limit.
+    pub fn hide(&mut self, photo: HiddenPhoto) {
+        self.hidden.retain(|h| *h != photo);
+        self.hidden.push(photo);
+        let excess = self.hidden.len().saturating_sub(HIDDEN_LIMIT);
+        self.hidden.drain(..excess);
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -573,6 +597,68 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["cur.jpg", "nxt.jpg", "span-cur.jpg", "span-nxt.jpg"]);
+    }
+
+    #[test]
+    fn the_hidden_list_drops_the_oldest_over_its_limit() {
+        let photo = |i: usize| HiddenPhoto {
+            source: SourceId::Pexels,
+            id: i.to_string(),
+        };
+        let mut state = State::default();
+        for i in 0..HIDDEN_LIMIT {
+            state.hide(photo(i));
+        }
+        // Hiding a listed photo again makes it the newest, not a second entry.
+        state.hide(photo(0));
+        assert_eq!(state.hidden.len(), HIDDEN_LIMIT);
+        assert_eq!(state.hidden.last(), Some(&photo(0)));
+
+        state.hide(photo(HIDDEN_LIMIT));
+        assert_eq!(state.hidden.len(), HIDDEN_LIMIT);
+        assert!(!state.hidden.contains(&photo(1)), "the oldest is dropped");
+        assert_eq!(state.hidden[0], photo(2));
+        assert_eq!(state.hidden[HIDDEN_LIMIT - 1], photo(HIDDEN_LIMIT));
+    }
+
+    /// `state.json` as the version before the hidden list (#105) wrote it.
+    #[test]
+    fn reads_state_saved_before_photos_could_be_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let set = r#"{"photos": [{"id": "ID", "file": "/c/ID.jpg", "author": "A",
+            "author_url": "", "photo_url": "", "preview_url": "", "location": null,
+            "description": null, "download_location": "", "color": null,
+            "source": "pexels", "display": {"id": "1", "name": "One", "x": 0, "y": 0,
+            "width": 160, "height": 90, "scale": 1.0, "layout_scale": null}}],
+            "spanned": null}"#;
+        let old = r#"{"current": CURRENT, "next": NEXT, "last_rotated": 7,
+            "topic_ids": {"wallpapers": "bo8jQKTaE0Y"},
+            "queue": {"wallhaven": [{"source": "wallhaven", "id": "q1", "width": 400,
+            "height": 300, "author": "A", "author_url": "", "photo_url": "",
+            "preview_url": "", "location": null, "description": null, "color": null,
+            "image": {"kind": "full", "url": "https://w.example/q1.jpg"},
+            "track_url": null}]}, "pexels_pages": 3}"#
+            .replace("CURRENT", &set.replace("ID", "cur"))
+            .replace("NEXT", &set.replace("ID", "nxt"));
+        fs::write(&path, old).unwrap();
+
+        let mut state = State::load(&path);
+
+        assert!(!state.keep_cache, "the file was read, not given up on");
+        assert_eq!(state.current.as_ref().unwrap().photos[0].id, "cur");
+        assert_eq!(state.next.as_ref().unwrap().photos[0].id, "nxt");
+        assert_eq!(state.queue[&SourceId::Wallhaven][0].id, "q1");
+        assert_eq!((state.last_rotated, state.pexels_pages), (7, Some(3)));
+        assert!(state.hidden.is_empty());
+
+        // And it keeps a hidden photo from then on.
+        state.hide(HiddenPhoto {
+            source: SourceId::Wallhaven,
+            id: "q1".into(),
+        });
+        state.save(&path).unwrap();
+        assert_eq!(State::load(&path), state);
     }
 
     #[test]

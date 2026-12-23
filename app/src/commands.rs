@@ -30,6 +30,25 @@ pub(super) fn favorite(state: State<'_, AppState>, index: Option<usize>) {
     state.send(Command::Favorite(index));
 }
 
+/// Never shows the photo at `index` in the snapshot again, and replaces it.
+/// `id` is the photo the page showed: a click that a rotation overtook hides
+/// nothing.
+#[tauri::command]
+pub(super) fn hide_photo(state: State<'_, AppState>, index: usize, id: String) {
+    state.send(Command::Hide { index, id });
+}
+
+/// Takes the photo hidden last off the hidden list, if it is still `id`.
+#[tauri::command]
+pub(super) fn undo_hide(state: State<'_, AppState>, id: String) {
+    state.send(Command::UndoHide { id });
+}
+
+#[tauri::command]
+pub(super) fn clear_hidden(state: State<'_, AppState>) {
+    state.send(Command::ClearHidden);
+}
+
 #[tauri::command]
 pub(super) fn save_settings(
     app: AppHandle,

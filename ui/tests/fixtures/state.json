@@ -11,7 +11,8 @@
       "description": "Solid color test image",
       "color": "#4d4d52",
       "display": "Built-in",
-      "source": "Favorites"
+      "source": "Favorites",
+      "from_favorites": true
     },
     {
       "id": "synthetic-1",
@@ -24,7 +25,8 @@
       "description": "Solid color test image",
       "color": "#4d4d52",
       "display": "External",
-      "source": "Favorites"
+      "source": "Favorites",
+      "from_favorites": true
     }
   ],
   "busy": false,
@@ -53,5 +55,7 @@
   },
   "photographer_note": "Search is set, so the photographer is not used.",
   "next_rotation_at": null,
-  "favorites_dir": "synthetic-favorites"
+  "favorites_dir": "synthetic-favorites",
+  "hidden_count": 0,
+  "last_hidden": null
 }

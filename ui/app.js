@@ -7,6 +7,8 @@ const $ = (id) => document.getElementById(id);
 let snapshot = null;
 // Which display's photo the popover shows when each has its own.
 let shown = 0;
+// The ID of the photo hidden since the popover opened, while Undo is offered.
+let undoable = null;
 
 function timeUntil(epochSeconds) {
   const minutes = Math.round((epochSeconds * 1000 - Date.now()) / 60000);
@@ -81,6 +83,15 @@ function render(s) {
   // Until there is a photo, the empty-state text says what's happening.
   $("btn-next").hidden = !w;
   $("btn-favorite").disabled = !w;
+  $("btn-hide").disabled = !w;
+  // Not `disabled` while busy: that would drop the keyboard focus.
+  $("btn-hide").setAttribute("aria-disabled", String(!w || s.busy));
+  const file = Boolean(w && w.from_favorites);
+  $("hide-hint").hidden = !file;
+  if (file) $("btn-hide").setAttribute("aria-describedby", "hide-hint");
+  else $("btn-hide").removeAttribute("aria-describedby");
+  renderUndo(s);
+  renderHidden(s.hidden_count);
   for (const id of ["btn-folder", "btn-folder-settings"]) {
     $(id).title = s.favorites_dir ? `Open ${s.favorites_dir}` : "";
   }
@@ -93,6 +104,33 @@ function render(s) {
   else if (s.settings.paused) status.textContent = "Rotation paused";
   else if (s.next_rotation_at && w) status.textContent = `Next wallpaper ${timeUntil(s.next_rotation_at)}`;
   else status.textContent = "";
+}
+
+// Offered until the popover closes or another photo is hidden, which the
+// worker reports in `last_hidden`.
+function renderUndo(s) {
+  const button = $("btn-undo");
+  const offer = undoable !== null && s.last_hidden === undoable;
+  const focused = document.activeElement === button;
+  button.hidden = !offer;
+  if (!offer && focused) $("btn-hide").focus();
+}
+
+function renderHidden(count) {
+  const photos = count === 1 ? "1 hidden photo" : `${count} hidden photos`;
+  const text = count ? photos : "No hidden photos";
+  // Written only when it changes, or a screen reader could repeat it.
+  if ($("hidden-count").textContent !== text) $("hidden-count").textContent = text;
+  $("btn-clear-hidden").hidden = count === 0;
+  $("hidden-question").textContent = `Show ${photos} again?`;
+  if (count === 0) askToClear(false);
+}
+
+// The confirmation replaces the button in place: a native dialog would take
+// the focus, and the popover hides when it loses that.
+function askToClear(asking) {
+  $("hidden-photos").hidden = asking;
+  $("hidden-confirm").hidden = !asking;
 }
 
 const sourceBoxes = () => [...document.querySelectorAll("input[data-source]")];
@@ -109,6 +147,7 @@ function syncSourceFields() {
 }
 
 function showSettingsPanel(name) {
+  askToClear(false);
   for (const button of document.querySelectorAll("[data-settings-panel]")) {
     const active = button.dataset.settingsPanel === name;
     button.setAttribute("aria-pressed", String(active));
@@ -204,6 +243,31 @@ $("btn-next").addEventListener("click", () =>
   invoke("next_wallpaper", { index: snapshot && snapshot.current.length > 1 ? shown : null }),
 );
 $("btn-favorite").addEventListener("click", () => invoke("favorite", { index: shown }));
+$("btn-hide").addEventListener("click", () => {
+  const w = snapshot && snapshot.current[shown];
+  if (!w || snapshot.busy) return;
+  undoable = w.id;
+  invoke("hide_photo", { index: shown, id: w.id });
+});
+$("btn-undo").addEventListener("click", () => {
+  const id = undoable;
+  undoable = null;
+  renderUndo(snapshot);
+  invoke("undo_hide", { id });
+});
+$("btn-clear-hidden").addEventListener("click", () => {
+  askToClear(true);
+  $("btn-clear-no").focus();
+});
+$("btn-clear-no").addEventListener("click", () => {
+  askToClear(false);
+  $("btn-clear-hidden").focus();
+});
+$("btn-clear-yes").addEventListener("click", () => {
+  askToClear(false);
+  $("hidden-count").focus();
+  invoke("clear_hidden");
+});
 $("btn-folder").addEventListener("click", () =>
   openFavorites((message) => {
     $("status").classList.add("error");
@@ -248,6 +312,8 @@ function showStartView() {
 }
 
 listen("popover-shown", async () => {
+  // Closing the popover ended the offer to undo.
+  undoable = null;
   // Switch before the round trip, so the window doesn't show Settings first.
   if (snapshot) showStartView();
   render(await invoke("get_state"));
