@@ -93,6 +93,7 @@ check_asset "$scratch/dist" '*-setup.exe' Wallpaper-Rotator_1.0.0_x64-setup.exe
 printf 'mock\n' > "$bundle/appimage/Wallpaper Rotator_1.0.1_amd64.AppImage"
 collect dist-two-appimages
 check_asset "$scratch/dist-two-appimages" '*.AppImage' none
+# The tools stay in appimage/tools, and must not count as the installer.
 rm "$bundle/appimage/"*.AppImage
 collect dist-no-appimage
 check_asset "$scratch/dist-no-appimage" '*.AppImage' none

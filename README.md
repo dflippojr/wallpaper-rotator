@@ -244,7 +244,7 @@ The standalone smoke scripts are destructive: run them only on a fresh disposabl
 
 Release builds use `scripts/prepare-bundle-cli.sh` and `app/tauri.bundle.conf.json` to include the CLI as a Tauri sidecar. `scripts/build-release.sh` does both automatically; the normal development configuration does not require a prebuilt sidecar.
 
-`scripts/collect-installers.sh <bundle-dir> <dist-dir>` copies the installers out of Tauri's bundle folder. It takes only files directly in a format's folder (`deb/`, `appimage/`, `dmg/`, `nsis/`), because Tauri CLI 2.13 and later keeps build tools that are AppImages themselves in `appimage/tools/`.
+`scripts/collect-installers.sh <bundle-dir> <dist-dir>` copies the installers out of Tauri's bundle folder into a new directory. It takes only files directly in a format's folder (such as `appimage/`), because Tauri CLI 2.13 and later keeps build tools that are AppImages themselves in `appimage/tools/`.
 
 ### Branch ruleset
 

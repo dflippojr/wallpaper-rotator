@@ -6,7 +6,8 @@
 set -euo pipefail
 bundle=${1:?pass the Tauri bundle directory}
 dist=${2:?pass the output directory}
-mkdir -p "$dist"
+# Fails on an existing directory, so old files never reach a release.
+mkdir "$dist"
 # Tauri puts each installer directly in its format's folder. Deeper files are
 # build tools: CLI 2.13 keeps linuxdeploy's own AppImages in appimage/tools.
 find "$bundle" -mindepth 2 -maxdepth 2 -type f \
