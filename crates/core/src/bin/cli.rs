@@ -13,8 +13,8 @@
 //!                                  size (physical pixels) for each
 //!   wallpaper-rotator-cli paths    show where files live
 //!
-//! Don't run `rotate`, `hide` or `clear-hidden` while the tray app is running; both would manage the
-//! same cache.
+//! Don't run `rotate`, `hide` or `clear-hidden` while the tray app is running;
+//! both would manage the same state and cache.
 
 use std::fs;
 

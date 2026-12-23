@@ -129,7 +129,7 @@ main > .photo {
 .hide-row { display: flex; align-items: center; gap: 10px; margin: 7px 14px 0; font-size: 11px; line-height: 16px; color: var(--muted); }
 .hide-row .link { flex: none; margin: 0; padding: 0; text-decoration: underline; }
 .hide-row .link[aria-disabled=true] { opacity: 0.5; cursor: default; }
-.hide-row span { margin-left: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hide-row span { flex: 1; line-height: 14px; text-align: right; }
 .status.error { color: var(--error); white-space: normal; }
 
 .primary {

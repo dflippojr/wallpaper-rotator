@@ -5,11 +5,11 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
-use super::hidden::saved_name;
+use super::names::safe_name;
 use super::Service;
 use crate::config::{Config, Unparseable};
 use crate::paths::Paths;
-use crate::source::SourceId;
+use crate::source::{favorites, SourceId};
 use crate::store::Wallpaper;
 
 /// Where "Save to favorites" copies photos: the folder the config names, or
@@ -36,6 +36,12 @@ pub fn favorites_folder(paths: &Paths) -> Result<PathBuf> {
     fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
     Ok(dir)
 }
+/// The file name "Save to favorites" gives a photo.
+pub(super) fn saved_name(source: SourceId, author: &str, id: &str) -> String {
+    let stem = favorites::stem(source, &safe_name(author), &safe_name(id));
+    format!("{stem}.jpg")
+}
+
 impl Service {
     pub(super) fn favorites_dir(&self) -> PathBuf {
         favorites_dir_in(&self.config, &self.paths)

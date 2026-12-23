@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use super::favorites::saved_name;
 use super::names::safe_name;
 use super::Service;
 use crate::source::{favorites, Candidate, SourceId};
@@ -52,12 +53,6 @@ impl<'a> HiddenPhotos<'a> {
         batch.retain(|c| !self.contains(c));
         batch
     }
-}
-
-/// The file name "Save to favorites" gives a photo.
-pub(super) fn saved_name(source: SourceId, author: &str, id: &str) -> String {
-    let stem = favorites::stem(source, &safe_name(author), &safe_name(id));
-    format!("{stem}.jpg")
 }
 
 /// A source had nothing to pick because the user has hidden what it offered.
@@ -145,9 +140,9 @@ impl Service {
     /// Photos left the hidden list: sources that had only hidden ones to
     /// offer can be asked again.
     fn unhid(&mut self, notice: &str) {
-        self.error = None;
         self.notice = Some(notice.into());
         if !self.all_hidden.is_empty() {
+            self.error = None;
             for source in self.all_hidden.drain() {
                 self.resting.remove(&source);
             }
