@@ -7,7 +7,9 @@ set -euo pipefail
 bundle=${1:?pass the Tauri bundle directory}
 dist=${2:?pass the output directory}
 mkdir -p "$dist"
-find "$bundle" -type f \
+# Tauri puts each installer directly in its format's folder. Deeper files are
+# build tools: CLI 2.13 keeps linuxdeploy's own AppImages in appimage/tools.
+find "$bundle" -mindepth 2 -maxdepth 2 -type f \
   \( -name '*.deb' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*-setup.exe' \) \
   -exec cp {} "$dist/" \;
 for f in "$dist"/*\ *; do
