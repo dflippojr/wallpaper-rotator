@@ -53,4 +53,47 @@ for triple in aarch64-apple-darwin x86_64-apple-darwin universal-apple-darwin; d
     failures=$((failures + 1))
   fi
 done
+
+# Collect a bundle tree laid out as Tauri CLI 2.13 leaves it, then look the
+# installers up with the smoke script's own one_asset. CLI 2.13 keeps
+# linuxdeploy, which is an AppImage itself, in appimage/tools (#104).
+sed -n '/^one_asset() {$/,/^}$/p' "$root/scripts/smoke-installed.sh" > "$scratch/one-asset.sh"
+check_asset() { # $1 = dist directory, $2 = glob, $3 = expected file name, or none
+  local found result=0
+  found=$(bash -c 'set -euo pipefail; source "$1"; assets=$2; one_asset "$3"' \
+    _ "$scratch/one-asset.sh" "$1" "$2" 2> "$scratch/result.txt") || result=$?
+  if [ "$3" != none ] && [ "$result" = 0 ] && [ "$found" = "$1/$3" ]; then
+    printf 'PASS: %s finds only %s\n' "$2" "$3"
+  elif [ "$3" = none ] && [ "$result" = 1 ] && grep -qF "Expected exactly one $2" "$scratch/result.txt"; then
+    printf 'PASS: %s is refused in %s\n' "$2" "${1##*/}"
+  else
+    printf 'FAIL: %s in %s: expected %s, got "%s" (exit %s)\n' "$2" "${1##*/}" "$3" "$found" "$result"
+    cat "$scratch/result.txt"
+    ls "$1"
+    failures=$((failures + 1))
+  fi
+}
+bundle="$scratch/bundle"
+mkdir -p "$bundle/deb" "$bundle/appimage/tools" "$bundle/dmg" "$bundle/nsis"
+for file in 'deb/Wallpaper Rotator_1.0.0_amd64.deb' \
+  'appimage/Wallpaper Rotator_1.0.0_amd64.AppImage' \
+  appimage/tools/linuxdeploy-07333c6-x86_64.AppImage \
+  appimage/tools/linuxdeploy-plugin-appimage.AppImage \
+  'dmg/Wallpaper Rotator_1.0.0_universal.dmg' \
+  'nsis/Wallpaper Rotator_1.0.0_x64-setup.exe'; do
+  printf 'mock\n' > "$bundle/$file"
+done
+collect() { bash "$root/scripts/collect-installers.sh" "$bundle" "$scratch/$1" > /dev/null; }
+collect dist
+check_asset "$scratch/dist" '*amd64.deb' Wallpaper-Rotator_1.0.0_amd64.deb
+check_asset "$scratch/dist" '*.AppImage' Wallpaper-Rotator_1.0.0_amd64.AppImage
+check_asset "$scratch/dist" '*.dmg' Wallpaper-Rotator_1.0.0_universal.dmg
+check_asset "$scratch/dist" '*-setup.exe' Wallpaper-Rotator_1.0.0_x64-setup.exe
+# The smoke step must still refuse a second real AppImage, and a missing one.
+printf 'mock\n' > "$bundle/appimage/Wallpaper Rotator_1.0.1_amd64.AppImage"
+collect dist-two-appimages
+check_asset "$scratch/dist-two-appimages" '*.AppImage' none
+rm "$bundle/appimage/"*.AppImage
+collect dist-no-appimage
+check_asset "$scratch/dist-no-appimage" '*.AppImage' none
 [ "$failures" = 0 ]
