@@ -799,6 +799,24 @@ fn unknown_files(w: &World) -> Vec<PathBuf> {
     files
 }
 
+/// Found by the rough months (#109): the photo of the day asks two services,
+/// and what is left when both refuse has to say so.
+#[test]
+fn a_rate_limited_photo_of_the_day_rests_for_twenty_minutes() {
+    let mut w = World::new(config(&[SourceId::Daily]), vec![screen("1", 160, 90)]);
+    w.api.status(Route::Bing, 429);
+    w.api.status(Route::Wikimedia, 429);
+    let error = w.run(Command::Next(None)).error.unwrap();
+    assert!(error.contains("rate limit reached"), "{error}");
+    let asked = w.api.requests().len();
+    w.clock_ahead.store(19 * 60, Ordering::SeqCst);
+    w.run(Command::Next(None));
+    assert_eq!(w.api.requests().len(), asked, "19 minutes");
+    w.clock_ahead.store(20 * 60 + 5, Ordering::SeqCst);
+    w.run(Command::Next(None));
+    assert!(w.api.requests().len() > asked, "20 minutes");
+}
+
 /// Found by the rough months (#109): a server that closes the connection
 /// early without having said how long the photo is.
 #[test]
