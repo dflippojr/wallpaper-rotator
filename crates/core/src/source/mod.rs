@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageReader};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Keys;
@@ -395,20 +396,86 @@ pub fn image_url(candidate: &Candidate, width: u32, height: u32) -> Option<Strin
     })
 }
 
-/// Scales `src` to cover `width`x`height`, crops the overflow from the
+/// A decoder for the image at `path`, and how the image must be turned to be
+/// upright: cameras store the sensor's pixels as they are and say so in an
+/// EXIF tag (#110). A tag that can't be read turns nothing.
+fn open_image(path: &Path) -> Result<(impl ImageDecoder, Orientation)> {
+    let mut decoder = ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .with_context(|| format!("could not open {}", path.display()))?
+        .into_decoder()
+        .with_context(|| format!("could not read the image in {}", path.display()))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    Ok((decoder, orientation))
+}
+
+/// The width and height of the image at `path` when it is upright, from its
+/// header only.
+pub(crate) fn upright_size(path: &Path) -> Result<(u32, u32)> {
+    let (decoder, orientation) = open_image(path)?;
+    let (width, height) = decoder.dimensions();
+    Ok(match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (height, width),
+        Orientation::NoTransforms
+        | Orientation::Rotate180
+        | Orientation::FlipHorizontal
+        | Orientation::FlipVertical => (width, height),
+    })
+}
+
+/// Decodes the image at `path` and turns it upright.
+fn decode_upright(path: &Path) -> Result<DynamicImage> {
+    let (mut decoder, orientation) = open_image(path)?;
+    let decoded = (|| {
+        // As `ImageReader::decode` does: `into_decoder` alone doesn't count
+        // the decoded image against the memory limit.
+        let mut limits = Limits::default();
+        limits.reserve(decoder.total_bytes())?;
+        decoder.set_limits(limits)?;
+        DynamicImage::from_decoder(decoder)
+    })();
+    let mut photo =
+        decoded.with_context(|| format!("could not read the image in {}", path.display()))?;
+    photo.apply_orientation(orientation);
+    Ok(photo)
+}
+
+/// Turns `src` upright, scales it to cover `width`x`height`, crops the overflow from the
 /// middle and writes a JPEG to `dest` (which may be `src`). With
 /// `landscape_only`, portrait images are refused: a 16:9 crop of one would
 /// keep only a strip.
 pub fn crop(src: &Path, width: u32, height: u32, dest: &Path, landscape_only: bool) -> Result<()> {
-    let photo = ImageReader::open(src)
-        .and_then(|r| r.with_guessed_format())
-        .with_context(|| format!("could not open {}", src.display()))?
-        .decode()
-        .with_context(|| format!("could not read the image in {}", src.display()))?;
+    let photo = decode_upright(src)?;
     if landscape_only && photo.height() > photo.width() {
         bail!("skipped a portrait image");
     }
     fit_rgb8(photo, width, height, |rgb| write_jpeg(rgb, dest))
+}
+
+/// Cuts off most of what [`fit_rgb8`]'s crop would throw away, if that is a
+/// lot: the photo is scaled whole before it is cropped, and a 4000x20 strip
+/// covers a 4K display only at 432000x2160, 2.8 GB (#116). Half as much again
+/// as the display shows stays, so the crop has the same middle and the same
+/// neighbouring pixels to blend; an ordinary photo has no more than that and
+/// is left as it is.
+fn trim_overflow(photo: DynamicImage, width: u32, height: u32) -> DynamicImage {
+    let (w, h) = (photo.width(), photo.height());
+    // One and a half times the part of a side that is shown, given the other
+    // side. The rest is even, so that the middle stays the middle.
+    let keep = |side: u32, other: u32, shown: u32, by: u32| {
+        let most = (3 * u64::from(other) * u64::from(shown)).div_ceil(2 * u64::from(by.max(1)));
+        let most = most.max(1);
+        let most = most + (u64::from(side).abs_diff(most) % 2);
+        u32::try_from(most).map_or(side, |most| most.min(side))
+    };
+    let (kept_w, kept_h) = (keep(w, h, width, height), keep(h, w, height, width));
+    if (kept_w, kept_h) == (w, h) {
+        return photo;
+    }
+    photo.crop_imm((w - kept_w) / 2, (h - kept_h) / 2, kept_w, kept_h)
 }
 
 /// Hands `use_it` the photo as RGB8 at `width`x`height`: scaled to cover that
@@ -424,6 +491,7 @@ pub(crate) fn fit_rgb8<T>(
     let rgb = if (photo.width(), photo.height()) == (width, height) {
         photo.into_rgb8()
     } else {
+        let photo = trim_overflow(photo, width, height);
         let fitted = photo.resize_to_fill(width, height, FilterType::CatmullRom);
         drop(photo);
         fitted.into_rgb8()
@@ -693,5 +761,195 @@ pub(crate) mod tests {
         unwatch();
         // The decoded original is gone by the time the resized image is used.
         assert_eq!(live_while_used, 0);
+    }
+
+    /// `upright` as a camera held at `orientation` (EXIF 1 to 8) stores it: a
+    /// JPEG with the sensor's pixels and a tag that says how to turn them.
+    pub fn jpeg_with_orientation(upright: &RgbImage, orientation: u8) -> Vec<u8> {
+        use image::imageops::{flip_horizontal, flip_vertical, rotate180, rotate270, rotate90};
+        // The opposite of what a viewer does for each value.
+        let stored = match orientation {
+            1 => upright.clone(),
+            2 => flip_horizontal(upright),
+            3 => rotate180(upright),
+            4 => flip_vertical(upright),
+            5 => rotate270(&flip_horizontal(upright)),
+            6 => rotate270(upright),
+            7 => rotate90(&flip_horizontal(upright)),
+            8 => rotate90(upright),
+            other => panic!("no such orientation: {other}"),
+        };
+        let mut jpg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpg, 95)
+            .encode_image(&stored)
+            .unwrap();
+        // A big-endian TIFF header and one directory with one SHORT, 0x0112.
+        let mut exif =
+            b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\0\0\0\0\0\0\0".to_vec();
+        exif[25] = orientation;
+        let len = (exif.len() + 2) as u16;
+        let mut file = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        file.extend(len.to_be_bytes());
+        file.extend(exif);
+        file.extend(&jpg[2..]);
+        file
+    }
+
+    /// Red, green, blue and white quarters, clockwise from the top left: no
+    /// two orientations of it look the same.
+    pub fn quarters(w: u32, h: u32) -> RgbImage {
+        RgbImage::from_fn(w, h, |x, y| match (x < w / 2, y < h / 2) {
+            (true, true) => Rgb([250, 0, 0]),
+            (false, true) => Rgb([0, 250, 0]),
+            (false, false) => Rgb([0, 0, 250]),
+            (true, false) => Rgb([250, 250, 250]),
+        })
+    }
+
+    /// The class of bug behind #110: whatever way up a file is stored, the
+    /// wallpaper is the upright photo.
+    #[test]
+    fn crop_turns_every_exif_orientation_upright() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("phone.jpg");
+        let dest = dir.path().join("out.jpg");
+        for (w, h) in [(300, 200), (200, 300)] {
+            let upright = quarters(w, h);
+            for orientation in 1..=8 {
+                let bytes = jpeg_with_orientation(&upright, orientation);
+                fs::write(&src, &bytes).unwrap();
+                crop(&src, 160, 90, &dest, false).unwrap();
+                let out = image::open(&dest).unwrap().into_rgb8();
+                assert_eq!(out.dimensions(), (160, 90), "orientation {orientation}");
+                for (x, y) in [(20, 10), (140, 10), (140, 80), (20, 80)] {
+                    let expected = quarters(160, 90).get_pixel(x, y).0;
+                    let got = out.get_pixel(x, y).0;
+                    assert!(
+                        got.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 20),
+                        "{w}x{h}, orientation {orientation}, ({x}, {y}): {got:?}, not {expected:?}"
+                    );
+                }
+                assert_eq!(fs::read(&src).unwrap(), bytes, "the original changed");
+            }
+        }
+    }
+
+    #[test]
+    fn a_portrait_is_refused_by_its_upright_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("phone.jpg");
+        let dest = dir.path().join("out.jpg");
+        for (w, h, orientation, refused) in [
+            (200, 300, 6, true),  // stored as landscape, 300x200
+            (300, 200, 6, false), // stored as portrait, 200x300
+        ] {
+            fs::write(&src, jpeg_with_orientation(&quarters(w, h), orientation)).unwrap();
+            let result = crop(&src, 160, 90, &dest, true);
+            assert_eq!(result.is_err(), refused, "upright {w}x{h}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn a_photo_untagged_or_tagged_upright_keeps_its_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = RgbImage::from_fn(320, 180, |x, y| Rgb([x as u8, y as u8, 7]));
+        let tagged = jpeg_with_orientation(&photo, 1);
+        // The same JPEG without its EXIF segment.
+        let mut untagged = tagged[..2].to_vec();
+        untagged.extend(&tagged[4 + usize::from(tagged[5])..]);
+        for (name, bytes) in [("tagged.jpg", tagged), ("untagged.jpg", untagged)] {
+            let src = dir.path().join(name);
+            fs::write(&src, bytes).unwrap();
+            let new = dir.path().join("new.jpg");
+            let old = dir.path().join("old.jpg");
+            crop(&src, 160, 90, &new, false).unwrap();
+            previous_crop(&src, 160, 90, &old);
+            assert_eq!(fs::read(&new).unwrap(), fs::read(&old).unwrap(), "{name}");
+        }
+    }
+
+    /// The decoder's memory limit still holds when the orientation is read
+    /// first: this header promises 50000x50000 pixels, 7.5 GB.
+    #[test]
+    fn an_image_too_big_to_decode_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("huge.jpg");
+        let mut bytes = jpeg_with_orientation(&quarters(16, 16), 1);
+        // The start-of-frame segment: length, precision, height, width.
+        let sof = bytes.windows(2).position(|b| b == [0xFF, 0xC0]).unwrap();
+        for at in [sof + 5, sof + 7] {
+            bytes[at..at + 2].copy_from_slice(&50_000u16.to_be_bytes());
+        }
+        fs::write(&src, bytes).unwrap();
+        assert_eq!(upright_size(&src).unwrap(), (50_000, 50_000));
+        let error = format!("{:#}", decode_upright(&src).unwrap_err());
+        assert!(error.contains("limit"), "{error}");
+    }
+
+    /// Fits a `w`x`h` photo and returns how many buffers were bigger than a
+    /// few times the photo and the output. A photo one pixel wide on an
+    /// ultrawide display needs the most, 4.8 times.
+    fn oversized_buffers((w, h): (u32, u32), (width, height): (u32, u32)) -> usize {
+        let photo = DynamicImage::ImageRgb8(RgbImage::from_pixel(w, h, Rgb([9, 9, 9])));
+        let bytes = |w: u32, h: u32| w as usize * h as usize * 3;
+        let few = 5 * (bytes(w, h) + bytes(width, height));
+        let (size, oversized) = large_allocations(few, || {
+            fit_rgb8(photo, width, height, |rgb| rgb.dimensions())
+        });
+        assert_eq!(size, (width, height), "from {w}x{h}");
+        oversized
+    }
+
+    /// The class of bug behind #116: memory depends on the photo's and the
+    /// display's size, whatever their shapes. Small displays first, so a
+    /// regression fails here and never gets to the gigabytes of a 4K one.
+    #[test]
+    fn no_shape_makes_the_fit_allocate_more_than_a_few_times_its_output() {
+        let displays = [(192, 108), (108, 192), (344, 144), (100, 100)];
+        for display in displays {
+            for photo in [
+                (400, 2),
+                (2, 400),
+                (400, 1),
+                (1, 400),
+                (1, 1),
+                (333, 7),
+                (7, 333),
+                (300, 200),
+                (200, 300),
+            ] {
+                assert_eq!(
+                    oversized_buffers(photo, display),
+                    0,
+                    "{photo:?} on {display:?}"
+                );
+            }
+        }
+        assert_eq!(oversized_buffers((4000, 20), (3840, 2160)), 0);
+    }
+
+    /// Red counts columns and green rows, one level per pixel, so the output
+    /// shows which part of the photo it is.
+    #[test]
+    fn ordinary_photos_show_the_same_part_as_before() {
+        for (w, h) in [(240, 160), (240, 135), (240, 180), (160, 240)] {
+            let photo =
+                DynamicImage::ImageRgb8(RgbImage::from_fn(w, h, |x, y| Rgb([x as u8, y as u8, 7])));
+            for (width, height) in [(320, 180), (96, 54), (180, 320), (54, 96)] {
+                let before = photo
+                    .resize_to_fill(width, height, FilterType::CatmullRom)
+                    .into_rgb8();
+                fit_rgb8(photo.clone(), width, height, |now| {
+                    assert_eq!(now.dimensions(), (width, height));
+                    for (x, y, pixel) in now.enumerate_pixels() {
+                        let was = before.get_pixel(x, y);
+                        assert!(
+                            pixel.0.iter().zip(was.0).all(|(a, b)| a.abs_diff(b) <= 1),
+                            "{w}x{h} on {width}x{height} at ({x}, {y}): {pixel:?}, was {was:?}"
+                        );
+                    }
+                });
+            }
+        }
     }
 }
