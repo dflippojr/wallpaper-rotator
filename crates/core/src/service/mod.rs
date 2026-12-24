@@ -123,6 +123,8 @@ pub struct Service {
     last_failed_fetch: u64,
     /// The error on show, if it says that placing the photos again failed.
     placing_error: Option<String>,
+    /// Why the state couldn't be saved, until it is. Every tick tries again.
+    save_error: Option<String>,
     /// The displays for which the cache cap had to drop a prefetched set.
     /// Prefetching waits until the cap, the sources or the displays
     /// change; without this, every tick would download a set only to
@@ -164,6 +166,13 @@ impl Service {
         self
     }
 
+    /// Makes the same random choices for the same `seed`, so that a test can
+    /// be repeated.
+    pub fn with_random(mut self, seed: u64) -> Self {
+        self.rng = seed | 1;
+        self
+    }
+
     fn now(&self) -> u64 {
         (self.clock)()
     }
@@ -194,6 +203,7 @@ impl Service {
             notice: None,
             last_failed_fetch: 0,
             placing_error: None,
+            save_error: None,
             prefetch_over_cap: None,
             resting: HashMap::new(),
             no_batches: HashMap::new(),
@@ -236,10 +246,22 @@ impl Service {
         (tx, handle)
     }
 
-    fn run(mut self, rx: Receiver<Command>) {
+    /// What the worker does first.
+    pub fn start(&mut self) {
         // Clean up anything left from a crash before doing anything else.
+        for file in [&self.paths.state_file, &self.paths.config_file] {
+            if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
+                store::remove_leftovers(dir, &format!("{}.", name.to_string_lossy()), ".tmp");
+            }
+        }
+        let (start, end) = favorites::PART;
+        store::remove_leftovers(&self.favorites_dir(), start, end);
         self.cleanup();
         self.handle(Command::Tick);
+    }
+
+    fn run(mut self, rx: Receiver<Command>) {
+        self.start();
         loop {
             let command = match rx.recv_timeout(TICK) {
                 Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
@@ -309,6 +331,9 @@ impl Service {
                 self.publish();
             }
             Command::Tick => {
+                if self.save_error.is_some() {
+                    self.save_state();
+                }
                 self.check_displays();
                 if self.rotation_due() {
                     self.notice = None;
@@ -470,18 +495,12 @@ impl Service {
             return;
         }
         self.log(&format!("displays changed: {} connected", live.len()));
-        let placed = (|| -> Result<Set> {
-            let set = match current.spanned {
-                Some(_) => self.stitch(current, &live)?,
-                None => current,
-            };
-            (self.hooks.apply)(&set.layout())?;
-            Ok(set)
-        })();
-        match placed {
-            Ok(set) => {
-                self.state.current = Some(set);
-                self.state.placed_for = live;
+        let set = match current.spanned {
+            Some(_) => self.stitch(current, &live),
+            None => Ok(current),
+        };
+        match set.and_then(|set| self.place(set, live)) {
+            Ok(()) => {
                 if self.placing_error.is_some() && self.placing_error == self.error {
                     self.error = None;
                 }
@@ -519,8 +538,24 @@ impl Service {
     }
 
     fn save_state(&mut self) {
-        if let Err(e) = self.state.save(&self.paths.state_file) {
-            self.fail(e);
+        match self.state.save(&self.paths.state_file) {
+            Ok(()) => {
+                let old = self.save_error.take();
+                if old.is_some() && old == self.error {
+                    self.error = None;
+                }
+            }
+            Err(e) => {
+                let message = self.scrub(&format!("{e:#}"));
+                if self.save_error.is_none() {
+                    self.log(&format!("error: {message}"));
+                    self.save_error = Some(message);
+                }
+                // What went wrong before this says more.
+                if self.error.is_none() {
+                    self.error = self.save_error.clone();
+                }
+            }
         }
     }
 

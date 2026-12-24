@@ -313,7 +313,8 @@ mod tests {
 
     /// A child process with a file size limit is killed by the system part-way
     /// through a save. The temporary file it leaves has the same mode as the
-    /// finished one, and `config.toml` is as it was.
+    /// finished one, and `config.toml` is as it was. The app finds that file
+    /// at a later start.
     #[cfg(unix)]
     #[test]
     fn an_interrupted_save_leaves_a_file_for_the_current_user() {
@@ -349,6 +350,13 @@ mod tests {
         assert!(fs::metadata(&left[0]).unwrap().len() > 0);
         assert_eq!(format!("{:o}", mode(&left[0])), "600");
         assert_eq!(fs::read(&path).unwrap(), before);
+
+        let hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        let file = fs::OpenOptions::new().write(true).open(&left[0]).unwrap();
+        file.set_modified(hours_ago).unwrap();
+        let found = crate::store::remove_leftovers(dir.path(), "config.toml.", ".tmp");
+        assert_eq!(found, 1);
+        assert!(!left[0].exists() && path.exists());
     }
 
     /// #92: the first-run write in `load_or_create` takes the same lock and

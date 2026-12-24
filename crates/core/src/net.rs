@@ -1,7 +1,7 @@
 //! HTTP shared by every photo source.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 use std::time::Duration;
@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use serde::de::DeserializeOwned;
 
-use crate::source;
+use crate::{source, store};
 
 const MAX_IMAGE_BYTES: u64 = 80 * 1024 * 1024;
 /// Wikimedia asks API clients to say who they are.
@@ -154,23 +154,57 @@ impl Http {
         let result = (|| -> Result<u64> {
             let response = self.get(name, url, &[])?;
             let mut reader = response.into_body().into_reader().take(MAX_IMAGE_BYTES + 1);
-            let mut file = File::create(&part)?;
+            let mut file = store::NewFile::create(&part)?;
             let written = io::copy(&mut reader, &mut file)?;
             if written > MAX_IMAGE_BYTES {
                 bail!("image is larger than {} MB", MAX_IMAGE_BYTES / 1024 / 1024);
             }
             file.sync_all()?;
+            // Only a reply that gives its length fails by itself.
+            if is_cut_off(&fs::read(&part)?) {
+                bail!("{name} sent only a part of the photo");
+            }
             Ok(written)
         })();
         match result {
             Ok(written) => {
-                fs::rename(&part, dest)?;
+                store::rename(&part, dest)?;
                 Ok(written)
             }
             Err(e) => {
-                let _ = fs::remove_file(&part);
+                let _ = store::remove_file(&part);
                 Err(e)
             }
+        }
+    }
+}
+
+/// Whether `image` is a JPEG that stops before its end marker. The decoder
+/// takes such a file and leaves the rest of the picture grey. Bytes after the
+/// end marker are fine, and a thumbnail's end marker isn't the photo's.
+fn is_cut_off(image: &[u8]) -> bool {
+    if !image.starts_with(&[0xFF, 0xD8]) {
+        return false;
+    }
+    let mut at = 2;
+    loop {
+        let Some(marker) = image
+            .get(at..)
+            .and_then(|rest| rest.iter().position(|&b| b == 0xFF))
+        else {
+            return true;
+        };
+        at += marker;
+        match image.get(at + 1) {
+            None => return true,
+            Some(0xD9) => return false,
+            // Padding, or image data: an escaped byte or a restart marker.
+            Some(0xFF) => at += 1,
+            Some(0x00 | 0x01 | 0xD0..=0xD7) => at += 2,
+            Some(_) => match image.get(at + 2..at + 4) {
+                Some(len) => at += 2 + usize::from(u16::from_be_bytes([len[0], len[1]])),
+                None => return true,
+            },
         }
     }
 }
@@ -393,6 +427,32 @@ mod tests {
             assert_eq!(Http::default().base(api.name), api.base);
         }
         assert_eq!(Http::default().base("nowhere"), "");
+    }
+
+    #[test]
+    fn a_jpeg_without_its_end_is_cut_off() {
+        let photo = image::RgbImage::from_fn(90, 60, |x, y| {
+            image::Rgb([(x * y) as u8, (x * 7) as u8, (y * 11) as u8])
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&photo)
+            .unwrap();
+        // With a thumbnail, which has an end marker of its own.
+        let mut with_thumb = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        with_thumb.extend((jpeg.len() as u16 + 2).to_be_bytes());
+        with_thumb.extend(&jpeg);
+        with_thumb.extend(&jpeg[2..]);
+        for whole in [&jpeg, &with_thumb] {
+            assert!(!is_cut_off(whole));
+            assert!(!is_cut_off(&[whole, &[0; 100][..]].concat()));
+            for len in 2..whole.len() {
+                assert!(is_cut_off(&whole[..len]), "{len} of {}", whole.len());
+            }
+        }
+        for other in [&b""[..], b"\xFF", b"\x89PNG\r\n", b"<html>"] {
+            assert!(!is_cut_off(other), "not a JPEG: the decoder's business");
+        }
     }
 
     #[test]
