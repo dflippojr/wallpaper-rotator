@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Result};
 
 use super::names::span_path;
-use super::picker::ids;
+use super::picker::Round;
 use super::view::fallback_notice;
 use super::{Service, FALLBACK_SIZE, RETRY_AFTER_SECS};
 use crate::source::{unsplash, Candidate, SourceId};
@@ -146,12 +146,11 @@ impl Service {
         let photo = match ready {
             Some(photo) => photo,
             None => {
-                let mut used = ids(self.state.current.iter().chain(&self.state.next));
-                let mut notes = Vec::new();
+                let mut round = Round::new(self.state.current.iter().chain(&self.state.next));
                 let size = (target.width, target.height);
-                let photo = self.photo_for(size, Some(target.clone()), &mut used, &mut notes)?;
-                if !notes.is_empty() {
-                    self.notice = Some(fallback_notice(&notes, &Set::single(photo.clone())));
+                let photo = self.photo_for(size, Some(target.clone()), &mut round)?;
+                if !round.notes.is_empty() {
+                    self.notice = Some(fallback_notice(&round.notes, &Set::single(photo.clone())));
                 }
                 photo
             }
@@ -185,8 +184,7 @@ impl Service {
         let Some(mut set) = self.state.next.take() else {
             return Ok(());
         };
-        let mut used = ids(self.state.current.iter().chain([&set]));
-        let mut notes = Vec::new();
+        let mut round = Round::new(self.state.current.iter().chain([&set]));
         for display in displays {
             if set
                 .photos
@@ -196,7 +194,7 @@ impl Service {
                 continue;
             }
             let size = (display.width, display.height);
-            match self.photo_for(size, Some(display.clone()), &mut used, &mut notes) {
+            match self.photo_for(size, Some(display.clone()), &mut round) {
                 Ok(photo) => set.photos.push(photo),
                 Err(e) => {
                     self.state.next = Some(set);
@@ -281,11 +279,10 @@ impl Service {
         order.sort_by_key(|&i| std::cmp::Reverse(u64::from(sizes[i].0) * u64::from(sizes[i].1)));
 
         // Don't show what's already on screen again.
-        let mut used = ids(&self.state.current);
-        let mut notes = Vec::new();
+        let mut round = Round::new(&self.state.current);
         let mut photos: Vec<Option<Wallpaper>> = vec![None; targets.len()];
         for i in order {
-            let photo = self.photo_for(sizes[i], targets[i].clone(), &mut used, &mut notes)?;
+            let photo = self.photo_for(sizes[i], targets[i].clone(), &mut round)?;
             photos[i] = Some(photo);
         }
         let mut set = Set {
@@ -295,7 +292,7 @@ impl Service {
         if each {
             set = self.restitch(set, displays)?;
         }
-        Ok((set, notes))
+        Ok((set, round.notes))
     }
 
     /// GNOME: stitches a set's photos into one image laid out like
