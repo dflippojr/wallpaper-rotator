@@ -112,9 +112,13 @@ impl Service {
 
     /// Replaces only the photo at `index` (one display's), keeping the
     /// others and the schedule. Falls back to rotating everything when the
-    /// photos aren't per display or that display is gone.
+    /// photos aren't per display, shouldn't be any more, or that display is gone.
     fn rotate_one(&mut self, index: usize) -> Result<()> {
         let displays = self.live_displays();
+        // The photos on screen can be older than the setting.
+        if !self.each(&displays) {
+            return self.rotate();
+        }
         let target = self
             .state
             .current
