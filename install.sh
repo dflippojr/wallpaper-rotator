@@ -292,20 +292,29 @@ if [ "$UNINSTALL" = 1 ]; then
       removed="$removed"$'\n'"    $p"
     done
   }
+  # within PATH FOLDER: whether PATH is somewhere inside FOLDER. By name, and
+  # by which folders they really are: either can go through a link, and a Mac
+  # takes a name in any case.
+  within() {
+    local d
+    case "$1" in "$2"/*) return 0 ;; esac
+    d=$(cd -P -- "$1" 2>/dev/null && pwd -P) || d=$1
+    while [ "${d%/*}" != "$d" ]; do
+      d=${d%/*}
+      if [ "${d:-/}" -ef "$2" ]; then return 0; fi
+    done
+    return 1
+  }
   # remove_own PATH: deletes one of the app's folders, except for what the
   # `keep` list names inside it.
   keep=()
   remove_own() {
-    local p=$1 k child real_p real_k inside=0
+    local p=$1 k child inside=0
     if [ -d "$p" ] && [ ! -L "$p" ]; then
-      # By name, and by where they really are if either goes through a link.
-      real_p=$(cd -P -- "$p" 2>/dev/null && pwd -P) || real_p=$p
       for k in "${keep[@]}"; do
         [ -d "$k" ] || continue
-        real_k=$(cd -P -- "$k" 2>/dev/null && pwd -P) || real_k=$k
-        if [ "$k" = "$p" ] || [ "$real_k" = "$real_p" ]; then return 0; fi
-        case "$k" in "$p"/*) inside=1 ;; esac
-        case "$real_k" in "$real_p"/*) inside=1 ;; esac
+        if [ "$k" -ef "$p" ]; then return 0; fi
+        if within "$k" "$p"; then inside=1; fi
       done
     else
       for k in "${keep[@]}"; do [ "$k" != "$p" ] || return 0; done
@@ -314,6 +323,25 @@ if [ "$UNINSTALL" = 1 ]; then
     for child in "$p"/* "$p"/.[!.]* "$p"/..?*; do
       if [ -e "$child" ]; then remove_own "$child"; fi
     done
+  }
+  # favorites_in FILE: the favorites folder this config sets. Prints nothing
+  # if it sets none, and "?" if this can't tell which one: it takes only a
+  # full path in plain quotes. The app writes a rare one (with both kinds of
+  # quote, say) with escapes, and takes a relative or empty one from wherever
+  # it was started.
+  favorites_in() {
+    local set
+    [ -f "$1" ] || return 0
+    set=$(sed -n -e '/^[[:space:]]*["'"'"']\{0,1\}favorites_dir/!d' \
+      -e 's/^[^=]*=[[:space:]]*"\([^"\]*\)"[[:space:]]*\(#.*\)\{0,1\}$/=\1/p;t' \
+      -e "s/^[^=]*=[[:space:]]*'\([^']*\)'[[:space:]]*\(#.*\)\{0,1\}\$/=\1/p;t" \
+      -e 's/.*/?/p' "$1") || set='?'
+    case "$set" in
+      "") ;;
+      *$'\n'*) echo '?' ;;
+      =/*) printf '%s\n' "${set#=}" ;;
+      *) echo '?' ;;
+    esac
   }
   progress 10 "Stopping $APP_NAME"
   stop_app
@@ -326,11 +354,12 @@ if [ "$UNINSTALL" = 1 ]; then
     fi
     progress 50 "Removing the app"
     remove "/Applications/$APP_NAME.app"
-    progress 75 "Removing its cache"
-    remove "$HOME/Library/Caches/dev.dflippojr.wallpaper-rotator" \
-           "$HOME/Library/Caches/dev.dflippojr.Wallpaper-Rotator" \
-           "$HOME/Library/WebKit/dev.dflippojr.wallpaper-rotator"
-    settings="$HOME/Library/Application Support/dev.dflippojr.Wallpaper-Rotator"
+    # The app keeps its settings and its data in one folder here.
+    config="$HOME/Library/Application Support/dev.dflippojr.Wallpaper-Rotator"
+    data=$config
+    cache="$HOME/Library/Caches/dev.dflippojr.Wallpaper-Rotator"
+    webview=("$HOME/Library/Caches/dev.dflippojr.wallpaper-rotator" \
+             "$HOME/Library/WebKit/dev.dflippojr.wallpaper-rotator")
   else
     progress 20 "Removing start at login"
     remove "$HOME/.config/autostart/$APP_NAME.desktop"
@@ -360,49 +389,49 @@ if [ "$UNINSTALL" = 1 ]; then
     config="${config_home%/}/wallpaperrotator"
     data="${data_home%/}/wallpaperrotator"
     cache="${cache_home%/}/wallpaperrotator"
-    # The favorites can be in one of them: the config may say so, and without
-    # a Pictures folder the app keeps them with its data.
-    never=("$data/Wallpaper Favorites")
-    if [ -d "$data/Wallpaper Favorites" ]; then favorites="$data/Wallpaper Favorites"; fi
-    # Take only a path in plain quotes. The app writes a rare one (with both
-    # kinds of quote, say) with escapes: then delete nothing it might be in.
-    if [ -f "$config/config.toml" ]; then
-      set_favorites=$(sed -n -e '/^[[:space:]]*["'"'"']\{0,1\}favorites_dir/!d' \
-        -e 's/^[^=]*=[[:space:]]*"\([^"\]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p;t' \
-        -e "s/^[^=]*=[[:space:]]*'\([^']*\)'[[:space:]]*\(#.*\)\{0,1\}\$/\1/p;t" \
-        -e 's/.*/unreadable/p' "$config/config.toml") || set_favorites=unreadable
-      case "$set_favorites" in
-        unreadable) die "can't tell from $config/config.toml where your favorites are, so the app's cache and settings folders were left alone; delete them yourself" ;;
-        /*) never+=("$set_favorites") favorites=$set_favorites ;;
-      esac
-    fi
-    progress 80 "Removing its cache"
-    keep=("${never[@]}" "$config" "$data")
-    if [ "$cache" -ef "$config" ] || [ "$cache" -ef "$data" ]; then
-      # One folder for everything: only the photos in it are cache.
-      remove_own "$cache/images"
-    else
-      remove_own "$cache"
-    fi
-    remove_own "$cache_home/dev.dflippojr.wallpaper-rotator"
-    remove_own "$data_home/dev.dflippojr.wallpaper-rotator"
+    webview=("$cache_home/dev.dflippojr.wallpaper-rotator" \
+             "$data_home/dev.dflippojr.wallpaper-rotator")
   fi
+  # The favorites can be in one of the app's folders: the config may say so,
+  # and without a Pictures folder the app keeps them with its data. If the
+  # config isn't clear, delete nothing they might be in.
+  never=("$data/Wallpaper Favorites")
+  if [ -d "$data/Wallpaper Favorites" ]; then favorites="$data/Wallpaper Favorites"; fi
+  set_favorites=$(favorites_in "$config/config.toml")
+  case "$set_favorites" in
+    "") ;;
+    /*) never+=("$set_favorites") favorites=$set_favorites ;;
+    *) die "can't tell from $config/config.toml where your favorites are, so the app's cache and settings folders were left alone; delete them yourself" ;;
+  esac
+  progress 80 "Removing its cache"
+  keep=("${never[@]}" "$config" "$data")
+  if [ "$cache" -ef "$config" ] || [ "$cache" -ef "$data" ]; then
+    # One folder for everything: only the photos in it are cache.
+    remove_own "$cache/images"
+  else
+    remove_own "$cache"
+  fi
+  for folder in "${webview[@]}"; do remove_own "$folder"; done
   if [ "$PURGE" = 1 ]; then
     progress 90 "Removing settings"
-    if [ "$PLATFORM" = macos ]; then
-      remove "$settings"
-    else
-      keep=("${never[@]}")
-      remove_own "$config"
-      [ "$config" -ef "$data" ] || remove_own "$data"
-    fi
+    keep=("${never[@]}")
+    remove_own "$config"
+    [ "$config" -ef "$data" ] || remove_own "$data"
   fi
   if [ "$PLATFORM" = linux ]; then
     # Folders from before a variable was set: not the app's now, so say so.
+    # They can still hold favorites, so name those too.
+    old_favorites=$(favorites_in "$HOME/.config/wallpaperrotator/config.toml")
     leftover() { # $1 = default folder, $2 = the one in use
-      if [ -e "$1" ] && [ "$1" != "$2" ] && ! [ "$1" -ef "$2" ]; then
-        show "Not removed: $1 (the XDG variables name another folder; delete it if you don't need it)"
-      fi
+      local f held=""
+      [ -e "$1" ] && [ "$1" != "$2" ] && ! [ "$1" -ef "$2" ] || return 0
+      for f in "${never[@]}" "$1/Wallpaper Favorites" "$old_favorites"; do
+        case "$f" in /*) ;; *) continue ;; esac
+        [ -d "$f" ] || continue
+        if [ "$f" -ef "$1" ] || within "$f" "$1"; then held="$held, $f"; fi
+      done
+      [ -z "$held" ] || held=", but it still holds your favorites: ${held#, }"
+      show "Not removed: $1 (the XDG variables name another folder; delete it if you don't need it$held)"
     }
     leftover "$HOME/.cache/wallpaperrotator" "$cache"
     if [ "$PURGE" = 1 ]; then

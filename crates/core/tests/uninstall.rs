@@ -72,6 +72,39 @@ impl Sandbox {
         }
     }
 
+    /// The macOS part of the script, on Linux too. It also deletes the app in
+    /// /Applications, so here `rm` refuses every path outside the sandbox.
+    fn on_a_mac() -> Self {
+        let s = Self::new();
+        let root = s.root().display();
+        let real = |tool| fs::read_link(s.root().join("bin").join(tool)).unwrap();
+        // With the usual PATH, in case that `rm` is itself a script.
+        let rm = format!(
+            "for p; do case \"$p\" in -*|'{root}'/*) ;; *) exit 0 ;; esac; done\n\
+             PATH='{}' exec '{}' \"$@\"",
+            std::env::var("PATH").unwrap(),
+            real("rm").display()
+        );
+        // On a Mac, mktemp doesn't look at TMPDIR first.
+        let mktemp = format!(
+            "exec '{}' -d '{root}/tmp/run.XXXXXX'",
+            real("mktemp").display()
+        );
+        for (name, body) in [
+            ("uname", "echo Darwin"),
+            ("sw_vers", "echo 15.0"),
+            ("launchctl", ""),
+            ("rm", &rm),
+            ("mktemp", &mktemp),
+        ] {
+            let file = s.root().join("bin").join(name);
+            let _ = fs::remove_file(&file);
+            fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        s
+    }
+
     fn root(&self) -> &Path {
         self.dir.path()
     }
@@ -123,6 +156,29 @@ impl Sandbox {
         text
     }
 
+    /// Checks that the script stops, names `config` and deletes no file.
+    fn refuses(&self, config: &Path) {
+        let before = self.files();
+        for args in [&["--uninstall", "--purge"][..], &["--uninstall"]] {
+            let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
+            let output = self
+                .command("/bin/bash")
+                .arg(script)
+                .args(args)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stderr);
+            let toml = &before[config];
+            assert_eq!(self.files(), before, "{toml} {args:?}\n{text}");
+            assert!(!output.status.success(), "{toml} {args:?}\n{text}");
+            let why = format!(
+                "can't tell from {} where your favorites are",
+                config.display()
+            );
+            assert!(text.contains(&why), "{text}");
+        }
+    }
+
     /// The paths a dry run says it would delete, in order.
     fn listed(&self, args: &[&str]) -> Vec<PathBuf> {
         let before = self.files();
@@ -155,12 +211,13 @@ impl Sandbox {
     }
 
     /// Uninstalls for real and checks that every file of the kinds in `gone`
-    /// is deleted and every other file is as it was.
-    fn uninstalls_only(&self, args: &[&str], gone: &[&str]) {
+    /// is deleted and every other file is as it was. Returns what it printed.
+    fn uninstalls_only(&self, args: &[&str], gone: &[&str]) -> String {
         let mut expected = self.files();
         expected.retain(|_, what| !gone.contains(&what.as_str()));
         let text = self.uninstall(args);
         assert_eq!(self.files(), expected, "{args:?} {:?}\n{text}", self.vars);
+        text
     }
 }
 
@@ -364,21 +421,101 @@ fn nothing_is_removed_when_the_favorites_setting_cannot_be_read() {
         s.put(&config, &toml::to_string_pretty(&setting).unwrap());
         s.put(&favorites.join("photo.jpg"), KEEP);
         s.put(&cache.join("images/a.jpg"), CACHED);
-        let before = s.files();
-        for args in [&["--uninstall", "--purge"][..], &["--uninstall"]] {
-            let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
-            let output = s
-                .command("/bin/bash")
-                .arg(script)
-                .args(args)
-                .output()
-                .unwrap();
-            let text = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(s.files(), before, "{name:?} {args:?}\n{text}");
-            assert!(!output.status.success(), "{text}");
-            assert!(text.contains(config.to_str().unwrap()), "{text}");
+        s.refuses(&config);
+    }
+}
+
+/// The app takes a relative folder from wherever it was started, so the
+/// script can't know which one it is. The same goes for an empty setting.
+#[test]
+fn nothing_is_removed_when_the_favorites_setting_is_relative() {
+    for value in ["mine", "./mine", "../mine", "~/Pictures", "$HOME/mine", ""] {
+        for quote in ['"', '\''] {
+            for mac in [false, true] {
+                let (s, config, data, cache) = if mac {
+                    let s = Sandbox::on_a_mac();
+                    let library = s.home.join("Library");
+                    let data = library.join(MAC_SETTINGS);
+                    (s, data.clone(), data, library.join(MAC_CACHE))
+                } else {
+                    let mut s = Sandbox::new();
+                    let [config, data, cache] =
+                        [(CONFIG, "conf"), (DATA, "data"), (CACHE, "cache")]
+                            .map(|(var, name)| s.point(var, name).join("wallpaperrotator"));
+                    (s, config, data, cache)
+                };
+                let config = config.join("config.toml");
+                s.put(&config, &format!("favorites_dir = {quote}{value}{quote}\n"));
+                s.put(&data.join("mine/photo.jpg"), KEEP);
+                s.put(&cache.join("images/a.jpg"), CACHED);
+                s.refuses(&config);
+            }
         }
     }
+}
+
+const MAC_SETTINGS: &str = "Application Support/dev.dflippojr.Wallpaper-Rotator";
+const MAC_CACHE: &str = "Caches/dev.dflippojr.Wallpaper-Rotator";
+
+/// Every file the app has on a Mac, with the favorites in `folder` of
+/// ~/Library. `named` is what the config calls that folder, if anything.
+/// Returns the config's text.
+fn mac_install(s: &Sandbox, folder: &str, named: Option<&Path>) -> String {
+    let library = s.home.join("Library");
+    let toml = match named {
+        Some(path) => format!("favorites_dir = \"{}\"\n", path.display()),
+        None => SETTINGS.to_string(),
+    };
+    s.put(&library.join(MAC_SETTINGS).join("config.toml"), &toml);
+    s.put(&library.join(MAC_SETTINGS).join("state.json"), SETTINGS);
+    for cached in [
+        "LaunchAgents/Wallpaper Rotator.plist",
+        "Caches/dev.dflippojr.Wallpaper-Rotator/images/a.jpg",
+        "Caches/dev.dflippojr.wallpaper-rotator/b",
+        "WebKit/dev.dflippojr.wallpaper-rotator/c",
+    ] {
+        s.put(&library.join(cached), CACHED);
+    }
+    s.put(&library.join("Caches/other/file"), KEEP);
+    s.put(&library.join(folder).join("photo.jpg"), KEEP);
+    s.put(&library.join(folder).join(".hidden/photo.jpg"), KEEP);
+    toml
+}
+
+/// #128: on a Mac too, the favorites stay wherever the config puts them, and
+/// everything else of the app goes.
+#[test]
+fn favorites_inside_an_app_folder_stay_on_a_mac() {
+    for (folder, set_in_config) in [
+        (format!("{MAC_SETTINGS}/mine"), true),
+        (format!("{MAC_SETTINGS}/mine/deeper"), true),
+        (format!("{MAC_SETTINGS}/Wallpaper Favorites"), false),
+        (format!("{MAC_CACHE}/images/mine"), true),
+        ("Caches/dev.dflippojr.wallpaper-rotator/mine".into(), true),
+        ("WebKit/dev.dflippojr.wallpaper-rotator/mine".into(), true),
+        ("elsewhere".into(), true),
+    ] {
+        let s = Sandbox::on_a_mac();
+        let favorites = s.home.join("Library").join(&folder);
+        let toml = mac_install(&s, &folder, set_in_config.then_some(&favorites));
+        s.uninstalls_only(&[], &[CACHED]);
+        let text = s.uninstalls_only(&["--purge"], &[SETTINGS, &toml]);
+        let untouched = format!("untouched: {}", favorites.display());
+        assert!(text.contains(&untouched), "{text}");
+    }
+}
+
+/// Most Macs take a path in any case, so the config can too.
+#[test]
+fn favorites_stay_when_the_config_names_them_in_another_case() {
+    let s = Sandbox::on_a_mac();
+    let folder = format!("{MAC_SETTINGS}/mine");
+    let named = s.home.join("Library").join(folder.to_uppercase());
+    let toml = mac_install(&s, &folder, Some(&named));
+    if !named.is_dir() {
+        return; // This disk tells the two apart, so they are two folders.
+    }
+    s.uninstalls_only(&["--purge"], &[CACHED, SETTINGS, &toml]);
 }
 
 /// The variables may name one folder, or one inside another. Without --purge
@@ -425,6 +562,42 @@ fn app_folders_no_longer_in_use_stay_and_are_named() {
     let text = s.uninstall(&["--purge"]);
     assert!(text.contains(&left), "{text}");
     assert!(old.join("config.toml").exists() && !used.exists());
+}
+
+/// Such a folder can still hold favorites. The line that says to delete it
+/// names them: the default ones, those the settings in use name, and those
+/// the old settings name.
+#[test]
+fn favorites_in_a_folder_no_longer_in_use_are_named() {
+    let mut s = Sandbox::new();
+    let used = s.point(CONFIG, "conf").join("wallpaperrotator");
+    s.point(DATA, "data");
+    s.point(CACHE, "cache");
+    let old =
+        [".cache", ".config", ".local/share"].map(|f| s.home.join(f).join("wallpaperrotator"));
+    let [in_cache, in_config, in_data] = [
+        old[0].join("mine"),
+        old[1].join("older ones"),
+        old[2].join("Wallpaper Favorites"),
+    ];
+    let setting = |folder: &Path| format!("favorites_dir = \"{}\"\n", folder.display());
+    s.put(&used.join("config.toml"), &setting(&in_cache));
+    s.put(&old[1].join("config.toml"), &setting(&in_config));
+    for favorites in [&in_cache, &in_config, &in_data] {
+        s.put(&favorites.join("photo.jpg"), KEEP);
+    }
+    let text = s.uninstall(&["--purge"]);
+    for (folder, favorites) in old.iter().zip([&in_cache, &in_config, &in_data]) {
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(&format!("Not removed: {} ", folder.display())))
+            .unwrap_or_else(|| panic!("{}: {text}", folder.display()));
+        for named in [&in_cache, &in_config, &in_data] {
+            let named_here = line.contains(named.to_str().unwrap());
+            assert_eq!(named_here, named == favorites, "{line}");
+        }
+        assert!(favorites.join("photo.jpg").exists());
+    }
 }
 
 /// The class of bug behind #120: the script works out on its own where the
