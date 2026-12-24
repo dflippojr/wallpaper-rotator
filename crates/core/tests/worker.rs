@@ -663,6 +663,115 @@ fn rotates_through_favorites_without_the_network() {
     assert!(w.api.requests().is_empty());
 }
 
+fn delete_favorites(w: &World) {
+    for file in fs::read_dir(w.favorites_dir()).unwrap() {
+        fs::remove_file(file.unwrap().path()).unwrap();
+    }
+}
+
+/// Thirty favorites, all queued, with one shown and one prefetched.
+fn thirty_favorites() -> World {
+    let mut w = World::new(config(&[SourceId::Favorites]), vec![screen("1", 160, 90)]);
+    let old: Vec<String> = (0..30).map(|i| format!("old{i}.png")).collect();
+    w.add_favorites(&old.iter().map(String::as_str).collect::<Vec<_>>());
+    w.run(Command::Next(None));
+    w
+}
+
+/// #115: a deleted file isn't a failed try, and the folder is listed again.
+#[test]
+fn many_deleted_favorites_do_not_stop_rotation() {
+    let mut w = thirty_favorites();
+    delete_favorites(&w);
+    w.add_favorites(&["new1.png", "new2.png", "new3.png"]);
+    w.run(Command::Next(None)); // the prefetched one, already in the cache
+    let mut seen = HashSet::new();
+    for _ in 0..3 {
+        let snap = w.run(Command::Next(None));
+        assert_eq!(snap.error, None);
+        let id = snap.current[0].id.clone();
+        assert!(id.starts_with("fav-new"), "{id}");
+        seen.insert(id);
+    }
+    assert_eq!(seen.len(), 3, "each new favorite once");
+}
+
+/// One file gone is reason enough to look: the user is changing the folder.
+#[test]
+fn a_renamed_favorite_is_found_under_its_new_name() {
+    let mut w = thirty_favorites();
+    let state = w.state();
+    let (shown, next) = current_and_next(&w);
+    let renamed = state.queue[&SourceId::Favorites]
+        .iter()
+        .find(|c| c.id != shown && c.id != next)
+        .unwrap();
+    let name = renamed.id.strip_prefix("fav-").unwrap();
+    fs::rename(
+        w.favorites_dir().join(name),
+        w.favorites_dir().join("renamed.png"),
+    )
+    .unwrap();
+    w.run(Command::Next(None));
+    let queue = &w.state().queue[&SourceId::Favorites];
+    let queued = |id: &str| queue.iter().filter(|c| c.id == id).count();
+    let next = current_and_next(&w).1;
+    assert_eq!(queued(&renamed.id), 0);
+    assert_eq!(
+        queued("fav-renamed.png") + usize::from(next == "fav-renamed.png"),
+        1
+    );
+}
+
+#[test]
+fn an_emptied_favorites_folder_says_so() {
+    let mut w = thirty_favorites();
+    delete_favorites(&w);
+    w.run(Command::Next(None)); // the prefetched one, already in the cache
+    let snap = w.run(Command::Next(None));
+    assert_eq!(
+        snap.error.as_deref(),
+        Some("the favorites folder is empty: save some favorites first")
+    );
+}
+
+/// A file that is there but can't be read is a failed try as before, so a
+/// folder full of them ends in an error and not in a loop.
+#[test]
+fn unreadable_favorites_still_count_as_failed_tries() {
+    let mut w = World::new(config(&[SourceId::Favorites]), vec![screen("1", 160, 90)]);
+    let names: Vec<String> = (0..8).map(|i| format!("cut{i}.png")).collect();
+    w.add_favorites(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    for name in &names {
+        let file = w.favorites_dir().join(name);
+        let whole = fs::read(&file).unwrap();
+        // The header, with the size, is intact; the picture isn't.
+        fs::write(&file, &whole[..60]).unwrap();
+    }
+    let snap = w.run(Command::Next(None));
+    assert!(snap.error.is_some());
+    assert_eq!(log_text(&w.paths).matches("skipped fav-cut").count(), 3);
+}
+
+#[test]
+fn a_hidden_favorite_stays_hidden_when_the_folder_is_listed_again() {
+    let mut w = thirty_favorites();
+    let (hidden, _) = hide(&mut w, 0);
+    let keep = hidden.strip_prefix("fav-").unwrap().to_string();
+    let file = w.favorites_dir().join(&keep);
+    let photo = fs::read(&file).unwrap();
+    delete_favorites(&w);
+    fs::write(&file, photo).unwrap();
+    w.add_favorites(&["new1.png", "new2.png"]);
+    w.run(Command::Next(None)); // the prefetched one, already in the cache
+    for _ in 0..5 {
+        let snap = w.run(Command::Next(None));
+        assert_eq!(snap.error, None);
+        assert!(snap.current[0].id.starts_with("fav-new"));
+        assert!(!chosen(&w).contains(&hidden));
+    }
+}
+
 #[test]
 fn wallhaven_and_photos_of_the_day_are_cropped_to_the_display() {
     let mut w = World::new(config(&[SourceId::Wallhaven]), vec![screen("1", 160, 90)]);
