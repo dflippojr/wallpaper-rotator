@@ -13,6 +13,7 @@ pub mod net;
 pub mod paths;
 pub mod probe;
 pub mod service;
+pub mod similar;
 pub mod source;
 pub mod store;
 pub mod wallpaper;

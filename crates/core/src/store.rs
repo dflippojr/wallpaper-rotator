@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::similar::Recent;
 use crate::source::{Candidate, SourceId};
 use crate::wallpaper::{Display, Layout};
 
@@ -148,6 +149,9 @@ pub struct State {
     /// Photos never to show again, oldest first, at most [`HIDDEN_LIMIT`].
     /// Add to it with [`State::hide`].
     pub hidden: Vec<HiddenPhoto>,
+    /// What the last photos looked like, to skip a new one that looks the
+    /// same. Fingerprints only, no images.
+    pub recent: Recent,
     /// The saved state was lost (`state.json` couldn't be read or parsed),
     /// so nothing says which cached image the desktop shows. Cleanup deletes
     /// nothing until a newly fetched photo is on screen. Saved, so a restart

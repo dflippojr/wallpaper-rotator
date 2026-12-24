@@ -9,6 +9,7 @@ use super::hidden::{HiddenPhotos, OnlyHidden};
 use super::names::cache_stem;
 use super::rotation::wallpaper_from;
 use super::Service;
+use crate::similar::Look;
 use crate::source::{unsplash, Candidate, SourceId};
 use crate::store::{Set, Wallpaper};
 use crate::wallpaper::Display;
@@ -24,8 +25,36 @@ const GOOD_ENOUGH: f64 = 0.75;
 const TRIES_PER_SOURCE: usize = 3;
 /// Queued candidates kept per source.
 const QUEUE_LIMIT: usize = 120;
+/// Photos to look at in one rotation, over all displays, to find ones that
+/// don't look like a recent photo: the first and two more.
+const LOOKS_PER_ROTATION: usize = 3;
+
+/// What the picks of one rotation (or one prefetch) share.
+pub(super) struct Round {
+    /// Photos not to pick: on screen, prefetched or picked already.
+    used: HashSet<String>,
+    /// What to tell the user about sources that failed.
+    pub(super) notes: Vec<String>,
+    /// How many more photos may be downloaded to replace one that looks like
+    /// a recent photo.
+    spare: usize,
+    /// Sources that already gave a new batch.
+    asked: HashSet<SourceId>,
+}
+
+impl Round {
+    pub(super) fn new<'a>(in_use: impl IntoIterator<Item = &'a Set>) -> Self {
+        Self {
+            used: ids(in_use),
+            notes: Vec::new(),
+            spare: LOOKS_PER_ROTATION - 1,
+            asked: HashSet::new(),
+        }
+    }
+}
+
 /// The IDs of every photo in `sets`.
-pub(super) fn ids<'a>(sets: impl IntoIterator<Item = &'a Set>) -> HashSet<String> {
+fn ids<'a>(sets: impl IntoIterator<Item = &'a Set>) -> HashSet<String> {
     sets.into_iter()
         .flat_map(|s| &s.photos)
         .map(|w| w.id.clone())
@@ -102,19 +131,76 @@ impl Service {
         }
     }
 
-    /// One photo at `size`, from the first source that can give one.
+    /// One photo at `size`. If it looks like a recent one, others are tried
+    /// while the round allows; if they all do, the one whose look-alike is
+    /// longest ago is used, so a small collection keeps rotating.
+    ///
+    /// The photos passed over stay in the cache folder until the cleanup that
+    /// follows every rotation and prefetch.
     pub(super) fn photo_for(
         &mut self,
         size: (u32, u32),
         display: Option<Display>,
-        used: &mut HashSet<String>,
-        notes: &mut Vec<String>,
+        round: &mut Round,
+    ) -> Result<Wallpaper> {
+        let mut photo = self.any_photo(size, &display, round)?;
+        let mut best: Option<(usize, Look, Wallpaper)> = None;
+        loop {
+            let look = match Look::read(&photo.file) {
+                Ok(look) => look,
+                Err(e) => {
+                    self.log(&format!("could not compare {}: {e:#}", photo.id));
+                    if best.is_some() {
+                        break;
+                    }
+                    return Ok(photo);
+                }
+            };
+            // Favorites are the user's own choice: remembered, never skipped.
+            let alike = match photo.source {
+                SourceId::Favorites => None,
+                _ => self.state.recent.last_like(&look),
+            };
+            let Some(ago) = alike else {
+                self.state.recent.add(&look);
+                return Ok(photo);
+            };
+            self.log(&format!(
+                "{} looks like the photo {} before it",
+                photo.id,
+                ago + 1
+            ));
+            if best.as_ref().is_none_or(|(oldest, ..)| ago > *oldest) {
+                best = Some((ago, look, photo));
+            }
+            let another = if round.spare > 0 {
+                round.spare -= 1;
+                self.another_photo(size, &display, round)
+            } else {
+                None
+            };
+            match another {
+                Some(next) => photo = next,
+                None => break,
+            }
+        }
+        let (_, look, photo) = best.context("no photo was kept")?;
+        self.state.recent.add(&look);
+        Ok(photo)
+    }
+
+    /// One photo at `size`, from the first source that can give one.
+    fn any_photo(
+        &mut self,
+        size: (u32, u32),
+        display: &Option<Display>,
+        round: &mut Round,
     ) -> Result<Wallpaper> {
         let mut first_error = None;
         for source in self.source_order() {
             // Favorites fill in quietly when they weren't asked for.
             let ticked = self.config.sources.contains(&source);
-            match self.photo_from(source, size, &display, used) {
+            match self.photo_from(source, size, display, round) {
                 Ok(photo) => return Ok(photo),
                 Err(e) => {
                     self.log(&format!("{} skipped: {e:#}", source.name()));
@@ -127,8 +213,8 @@ impl Service {
                         } else {
                             format!("{} failed", source.name())
                         };
-                        if !notes.contains(&note) {
-                            notes.push(note);
+                        if !round.notes.contains(&note) {
+                            round.notes.push(note);
                         }
                         first_error.get_or_insert(e);
                     }
@@ -146,22 +232,58 @@ impl Service {
         }))
     }
 
+    /// A photo to use instead of one that looks like a recent one, or `None`
+    /// if there is nothing better than what the round already has. Only
+    /// ticked sources, no photo twice, and a source that fails is no news to
+    /// the user: there is a photo to show.
+    fn another_photo(
+        &mut self,
+        size: (u32, u32),
+        display: &Option<Display>,
+        round: &mut Round,
+    ) -> Option<Wallpaper> {
+        for source in self.source_order() {
+            if !self.config.sources.contains(&source) {
+                continue;
+            }
+            let fits = |best: Option<(usize, f64)>| best.is_some_and(|(_, c)| c >= GOOD_ENOUGH);
+            if !fits(self.best_queued(source, size, &round.used)) && !round.asked.contains(&source)
+            {
+                round.asked.insert(source);
+                if let Err(e) = self.refill(source, size) {
+                    self.log(&format!("{} skipped: {e:#}", source.name()));
+                    self.rest(source, &e);
+                    continue;
+                }
+            }
+            let Some((index, _)) = self.best_queued(source, size, &round.used) else {
+                continue;
+            };
+            match self.download(source, index, size, display, round) {
+                Ok(photo) => return Some(photo),
+                Err(e) => self.log(&format!("no other photo from {}: {e:#}", source.name())),
+            }
+        }
+        None
+    }
+
     /// The best-fitting queued photo from `source` (refilling the queue
     /// when nothing fits well), downloaded at `size`.
     fn photo_from(
         &mut self,
         source: SourceId,
-        (width, height): (u32, u32),
+        size: (u32, u32),
         display: &Option<Display>,
-        used: &mut HashSet<String>,
+        round: &mut Round,
     ) -> Result<Wallpaper> {
         let mut refilled = false;
         let mut offered_hidden = false;
         let mut tries = 0;
         loop {
-            let best = self.best_queued(source, (width, height), used);
+            let best = self.best_queued(source, size, &round.used);
             if !refilled && best.is_none_or(|(_, cover)| cover < GOOD_ENOUGH) {
-                offered_hidden = self.refill(source, (width, height))?;
+                round.asked.insert(source);
+                offered_hidden = self.refill(source, size)?;
                 refilled = true;
                 continue;
             }
@@ -170,8 +292,8 @@ impl Service {
             // on screen right now.
             let best = best.or_else(|| {
                 let on_screen = ids(&self.state.current);
-                self.best_queued(source, (width, height), &on_screen)
-                    .or_else(|| self.best_queued(source, (width, height), &HashSet::new()))
+                self.best_queued(source, size, &on_screen)
+                    .or_else(|| self.best_queued(source, size, &HashSet::new()))
             });
             let Some((index, _)) = best else {
                 if offered_hidden {
@@ -179,26 +301,43 @@ impl Service {
                 }
                 bail!("{} had no photos", source.name());
             };
-            let candidate = self
-                .state
-                .queue
-                .get_mut(&source)
-                .map(|q| q.remove(index))
-                .context("queue changed")?;
-            used.insert(candidate.id.clone());
-            let file = self.paths.images_dir.join(format!(
-                "{}-{width}x{height}.jpg",
-                cache_stem(&candidate.id)
-            ));
-            match source::fetch_image(&self.http, &candidate, width, height, &file) {
-                Ok(()) => return Ok(wallpaper_from(candidate, file, display.clone())),
+            match self.download(source, index, size, display, round) {
+                Ok(photo) => return Ok(photo),
                 Err(e) => {
                     tries += 1;
-                    self.log(&format!("skipped {}: {e:#}", candidate.id));
                     if net::is_rate_limited(&e) || tries >= TRIES_PER_SOURCE {
                         return Err(e);
                     }
                 }
+            }
+        }
+    }
+
+    /// Takes the photo at `index` off `source`'s queue and downloads it.
+    fn download(
+        &mut self,
+        source: SourceId,
+        index: usize,
+        (width, height): (u32, u32),
+        display: &Option<Display>,
+        round: &mut Round,
+    ) -> Result<Wallpaper> {
+        let candidate = self
+            .state
+            .queue
+            .get_mut(&source)
+            .map(|q| q.remove(index))
+            .context("queue changed")?;
+        round.used.insert(candidate.id.clone());
+        let file = self.paths.images_dir.join(format!(
+            "{}-{width}x{height}.jpg",
+            cache_stem(&candidate.id)
+        ));
+        match source::fetch_image(&self.http, &candidate, width, height, &file) {
+            Ok(()) => Ok(wallpaper_from(candidate, file, display.clone())),
+            Err(e) => {
+                self.log(&format!("skipped {}: {e:#}", candidate.id));
+                Err(e)
             }
         }
     }
