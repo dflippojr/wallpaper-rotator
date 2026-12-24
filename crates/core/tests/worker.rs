@@ -1845,3 +1845,91 @@ fn a_photo_and_its_copy_in_favorites_are_hidden_together() {
         assert!(!chosen(&w).contains(&original));
     }
 }
+
+// ---- Favorites: cut off, sideways, long-named and huge (#113, #110, #114, #116) ----
+
+/// Runs the test called `name` again in a child process under a shell limit,
+/// such as `ulimit -f 40`, with `ROTATOR_LIMITED_HOME` set to `home`.
+#[cfg(target_os = "linux")]
+fn run_limited(name: &str, limit: &str, home: &Path) {
+    let output = std::process::Command::new("bash")
+        .args(["-c", &format!("{limit}; exec \"$0\" \"$@\"")])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env("ROTATOR_LIMITED_HOME", home)
+        .output()
+        .unwrap();
+    // A name that matches no test exits 0, so also require that it ran.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{}: {stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The files in `dir`, hidden ones too.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A file-size limit stands in for a full disk: the copy stops part-way.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_save_that_fails_part_way_leaves_nothing_and_the_next_one_is_whole() {
+    const NAME: &str = "a_save_that_fails_part_way_leaves_nothing_and_the_next_one_is_whole";
+    if let Some(home) = std::env::var_os("ROTATOR_LIMITED_HOME") {
+        let paths = Paths::under(Path::new(&home));
+        let hooks = Hooks {
+            apply: Box::new(|_| Ok(())),
+            displays: Box::new(Vec::new),
+            notify: Box::new(|_| {}),
+        };
+        let mut service = Service::new(paths.clone(), hooks).unwrap();
+        service.handle(Command::Favorite(Some(0)));
+        let snap = service.snapshot();
+        let error = snap.error.expect("the popover shows the error");
+        assert!(error.contains("could not copy the wallpaper"), "{error}");
+        assert_eq!(snap.notice, None);
+        assert_eq!(
+            listing(&paths.default_favorites_dir),
+            Vec::<String>::new(),
+            "left behind by the failed save"
+        );
+        return;
+    }
+
+    let mut w = World::new(config(&[SourceId::Wallhaven]), vec![screen("1", 160, 90)]);
+    w.run(Command::Next(None));
+    let cached = w.state().current.unwrap().photos[0].file.clone();
+    noise(&cached, 400, 300, 7);
+    let photo = fs::read(&cached).unwrap();
+    assert!(photo.len() > 100_000, "must not fit under the limit");
+
+    run_limited(
+        NAME,
+        "trap '' XFSZ; ulimit -f 40",
+        w.paths.config_file.parent().unwrap(),
+    );
+
+    // There is room again: the same click makes a complete copy.
+    let snap = w.run(Command::Favorite(Some(0)));
+    assert!(snap.notice.unwrap().starts_with("Saved to"));
+    let saved = listing(&w.favorites_dir());
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let saved = w.favorites_dir().join(&saved[0]);
+    assert_eq!(fs::read(&saved).unwrap(), photo);
+
+    // And once more: already there in full, so it isn't written again.
+    let before = fs::metadata(&saved).unwrap().modified().unwrap();
+    let snap = w.run(Command::Favorite(Some(0)));
+    assert!(snap.notice.unwrap().starts_with("Saved to"));
+    assert_eq!(fs::metadata(&saved).unwrap().modified().unwrap(), before);
+    assert_eq!(fs::read(&saved).unwrap(), photo);
+}
