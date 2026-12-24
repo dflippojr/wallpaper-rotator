@@ -8,8 +8,8 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use super::favorites::saved_name;
-use super::names::safe_name;
+use super::favorites::{older_name, saved_name};
+use super::names::{hashed_id, safe_name};
 use super::Service;
 use crate::source::{favorites, Candidate, SourceId};
 use crate::store::HiddenPhoto;
@@ -20,7 +20,10 @@ use crate::store::HiddenPhoto;
 /// same photo: hiding either one covers both.
 pub(super) struct HiddenPhotos<'a> {
     listed: HashSet<(SourceId, &'a str)>,
-    /// The same photos with the ID as a favorite's file name spells it.
+    /// The same photos with the ID as a favorite's file name spells it: whole
+    /// or with a hash, and, in names from before #114, cut or with characters
+    /// replaced. Two photos can share such an older name, and then nothing
+    /// tells which one the file is, so hiding either covers it.
     as_saved: HashSet<(SourceId, String)>,
 }
 
@@ -28,7 +31,10 @@ impl<'a> HiddenPhotos<'a> {
     pub(super) fn of(list: &'a [HiddenPhoto]) -> Self {
         Self {
             listed: list.iter().map(|h| (h.source, h.id.as_str())).collect(),
-            as_saved: list.iter().map(|h| (h.source, safe_name(&h.id))).collect(),
+            as_saved: list
+                .iter()
+                .flat_map(|h| [safe_name(&h.id), hashed_id(&h.id)].map(|id| (h.source, id)))
+                .collect(),
         }
     }
 
@@ -44,8 +50,10 @@ impl<'a> HiddenPhotos<'a> {
             return favorites::saved_photo(id)
                 .is_some_and(|(source, id)| self.as_saved.contains(&(source, id.to_string())));
         }
-        let copy = favorites::id_of(&saved_name(source, author, id));
-        self.listed.contains(&(SourceId::Favorites, copy.as_str()))
+        [saved_name, older_name].iter().any(|name| {
+            let copy = favorites::id_of(&name(source, author, id));
+            self.listed.contains(&(SourceId::Favorites, copy.as_str()))
+        })
     }
 
     /// `batch` without the hidden photos.

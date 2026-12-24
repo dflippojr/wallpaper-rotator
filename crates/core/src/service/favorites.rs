@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use super::names::safe_name;
+use super::names::{cut, hashed_id, safe_name};
 use super::Service;
 use crate::config::{Config, Unparseable};
 use crate::paths::Paths;
@@ -37,10 +37,40 @@ pub fn favorites_folder(paths: &Paths) -> Result<PathBuf> {
     fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
     Ok(dir)
 }
-/// The file name "Save to favorites" gives a photo.
+
+/// The most bytes a file name can have on Linux and macOS. Windows counts
+/// UTF-16 units, which are never more than the bytes.
+const MAX_NAME_BYTES: usize = 255;
+/// An ID up to this long is never cut to make room for the author.
+const MAX_ID_BYTES: usize = 128;
+
+/// The file name "Save to favorites" gives a photo. It fits on the disk and
+/// no two IDs of a source share it: an ID that a file name can't hold as it
+/// is gets a hash (#114). Every other photo keeps its [`older_name`], so the
+/// copies people have are still recognised.
 pub(super) fn saved_name(source: SourceId, author: &str, id: &str) -> String {
-    let stem = favorites::stem(source, &safe_name(author), &safe_name(id));
-    format!("{stem}.jpg")
+    let older = older_name(source, author, id);
+    let whole_id = safe_name(id) == id;
+    if whole_id && older.len() <= MAX_NAME_BYTES {
+        return older;
+    }
+    let id = if whole_id && id.len() <= MAX_ID_BYTES {
+        id.to_string()
+    } else {
+        hashed_id(id)
+    };
+    let room = MAX_NAME_BYTES - file_name(source, "", &id).len();
+    file_name(source, cut(&safe_name(author), room), &id)
+}
+
+/// The name for every photo before #114: author and ID were cut at 80
+/// characters, so it could be too long, or the same for two photos.
+pub(super) fn older_name(source: SourceId, author: &str, id: &str) -> String {
+    file_name(source, &safe_name(author), &safe_name(id))
+}
+
+fn file_name(source: SourceId, author: &str, id: &str) -> String {
+    format!("{}.jpg", favorites::stem(source, author, id))
 }
 
 /// Copies `src` to `dest` in one rename, so a copy that fails part-way (the
