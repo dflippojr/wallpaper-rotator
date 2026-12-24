@@ -8,12 +8,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use super::hidden::{HiddenPhotos, OnlyHidden};
 use super::names::cache_stem;
 use super::rotation::wallpaper_from;
-use super::Service;
+use super::{Rest, Service};
 use crate::similar::Look;
-use crate::source::{unsplash, Candidate, SourceId};
+use crate::source::{unsplash, Candidate, Image, SourceId};
 use crate::store::{Set, Wallpaper};
 use crate::wallpaper::Display;
-use crate::{net, now, source};
+use crate::{net, source};
 
 /// How long a source rests after a rate limit, or after another error.
 const RATE_LIMIT_REST_SECS: u64 = 20 * 60;
@@ -70,6 +70,12 @@ fn coverage(photo: (u32, u32), size: (u32, u32)) -> f64 {
     let h = f64::from(photo.1) / f64::from(size.1.max(1));
     w.min(h).min(1.0)
 }
+
+/// Whether to ask for a fresh batch before using this best queued photo.
+fn needs_batch(best: Option<(usize, f64)>) -> bool {
+    best.is_none_or(|(_, cover)| cover < GOOD_ENOUGH)
+}
+
 impl Service {
     /// Whether a source can be asked at all (it has the key it needs).
     fn usable(&self, source: SourceId) -> bool {
@@ -98,16 +104,19 @@ impl Service {
     }
 
     /// Ticked, usable sources not resting, in random order, then the
-    /// favorites folder as a last resort even when it isn't ticked.
-    fn source_order(&mut self) -> Vec<SourceId> {
-        let now = now();
+    /// favorites folder as a last resort even when it isn't ticked. A source
+    /// that gives no batches now counts as resting once its queue has nothing
+    /// but `used` photos.
+    fn source_order(&mut self, used: &HashSet<String>) -> Vec<SourceId> {
+        let now = self.now();
         let mut order: Vec<SourceId> = self
             .config
             .sources
             .clone()
             .into_iter()
             .filter(|&s| self.usable(s))
-            .filter(|s| self.resting.get(s).is_none_or(|&until| now >= until))
+            .filter(|s| self.resting.get(s).is_none_or(|rest| rest.left(now) == 0))
+            .filter(|&s| !self.gives_no_batch(s) || self.best_queued(s, (1, 1), used).is_some())
             .collect();
         order.dedup();
         self.shuffle(&mut order);
@@ -117,13 +126,20 @@ impl Service {
         order
     }
 
+    /// How long to leave a source alone after this error.
+    fn rest_after(&self, e: &anyhow::Error) -> Rest {
+        Rest {
+            since: self.now(),
+            secs: if net::is_rate_limited(e) {
+                RATE_LIMIT_REST_SECS
+            } else {
+                ERROR_REST_SECS
+            },
+        }
+    }
+
     fn rest(&mut self, source: SourceId, e: &anyhow::Error) {
-        let secs = if net::is_rate_limited(e) {
-            RATE_LIMIT_REST_SECS
-        } else {
-            ERROR_REST_SECS
-        };
-        self.resting.insert(source, now() + secs);
+        self.resting.insert(source, self.rest_after(e));
         if e.is::<OnlyHidden>() {
             self.all_hidden.insert(source);
         } else {
@@ -197,7 +213,7 @@ impl Service {
         round: &mut Round,
     ) -> Result<Wallpaper> {
         let mut first_error = None;
-        for source in self.source_order() {
+        for source in self.source_order(&round.used) {
             // Favorites fill in quietly when they weren't asked for.
             let ticked = self.config.sources.contains(&source);
             match self.photo_from(source, size, display, round) {
@@ -222,12 +238,16 @@ impl Service {
             }
         }
         Err(first_error.unwrap_or_else(|| {
+            let now = self.now();
             let wait = self
                 .resting
                 .values()
+                .chain(self.no_batches.values())
+                .map(|rest| rest.left(now))
+                .filter(|&left| left > 0)
                 .min()
-                .map(|until| until.saturating_sub(now()).div_ceil(60))
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .div_ceil(60);
             anyhow!("every photo source is resting after an error; trying again in {wait} min")
         }))
     }
@@ -242,15 +262,14 @@ impl Service {
         display: &Option<Display>,
         round: &mut Round,
     ) -> Option<Wallpaper> {
-        for source in self.source_order() {
+        for source in self.source_order(&round.used) {
             if !self.config.sources.contains(&source) {
                 continue;
             }
-            let fits = |best: Option<(usize, f64)>| best.is_some_and(|(_, c)| c >= GOOD_ENOUGH);
-            if !fits(self.best_queued(source, size, &round.used)) && !round.asked.contains(&source)
-            {
-                round.asked.insert(source);
-                if let Err(e) = self.refill(source, size) {
+            let changed = self.drop_deleted_favorites(source);
+            let best = self.best_queued(source, size, &round.used);
+            if (changed || needs_batch(best)) && !round.asked.contains(&source) {
+                if let Err(e) = self.new_batch(source, size, round) {
                     self.log(&format!("{} skipped: {e:#}", source.name()));
                     self.rest(source, &e);
                     continue;
@@ -276,21 +295,28 @@ impl Service {
         display: &Option<Display>,
         round: &mut Round,
     ) -> Result<Wallpaper> {
+        // A folder that lost files may have gained some.
+        let changed = self.drop_deleted_favorites(source);
         let mut refilled = false;
         let mut offered_hidden = false;
         let mut tries = 0;
+        let mut failed = None;
         loop {
             let best = self.best_queued(source, size, &round.used);
-            if !refilled && best.is_none_or(|(_, cover)| cover < GOOD_ENOUGH) {
-                round.asked.insert(source);
-                offered_hidden = self.refill(source, size)?;
+            if !refilled && (changed || needs_batch(best)) {
+                offered_hidden = self.new_batch(source, size, round)?;
                 refilled = true;
                 continue;
             }
             // A small pool (a few favorites, say) may have nothing unused
             // left: repeat one rather than fail, preferring one that isn't
-            // on screen right now.
+            // on screen right now. Not while the source gives no batches:
+            // there may be more, and other sources can fill in.
+            let repeat = !self.gives_no_batch(source);
             let best = best.or_else(|| {
+                if !repeat {
+                    return None;
+                }
                 let on_screen = ids(&self.state.current);
                 self.best_queued(source, size, &on_screen)
                     .or_else(|| self.best_queued(source, size, &HashSet::new()))
@@ -299,7 +325,7 @@ impl Service {
                 if offered_hidden {
                     return Err(OnlyHidden(source).into());
                 }
-                bail!("{} had no photos", source.name());
+                return Err(failed.unwrap_or_else(|| anyhow!("{} had no photos", source.name())));
             };
             match self.download(source, index, size, display, round) {
                 Ok(photo) => return Ok(photo),
@@ -308,9 +334,53 @@ impl Service {
                     if net::is_rate_limited(&e) || tries >= TRIES_PER_SOURCE {
                         return Err(e);
                     }
+                    failed = Some(e);
                 }
             }
         }
+    }
+
+    /// Whether `source` is known to give no new batch for now.
+    fn gives_no_batch(&self, source: SourceId) -> bool {
+        self.no_batches
+            .get(&source)
+            .is_some_and(|rest| rest.left(self.now()) > 0)
+    }
+
+    /// Asks `source` for a new batch if it may be asked. Fails only if that
+    /// leaves nothing to pick: queued photos do without. Returns whether the
+    /// batch offered hidden photos.
+    fn new_batch(&mut self, source: SourceId, size: (u32, u32), round: &mut Round) -> Result<bool> {
+        round.asked.insert(source);
+        let queued = self.best_queued(source, size, &round.used).is_some();
+        if self.gives_no_batch(source) {
+            if !queued {
+                bail!("{} is resting after an error", source.name());
+            }
+            return Ok(false);
+        }
+        match self.refill(source, size) {
+            Err(e) if queued => {
+                self.log(&format!("no new photos from {}: {e:#}", source.name()));
+                // The favorites folder is free to list again at any time.
+                if source != SourceId::Favorites {
+                    self.no_batches.insert(source, self.rest_after(&e));
+                }
+                Ok(false)
+            }
+            done => done,
+        }
+    }
+
+    /// Takes favorites whose file is gone off the queue, and returns whether
+    /// there were any. A deleted file is the user's doing, not a failed try.
+    fn drop_deleted_favorites(&mut self, source: SourceId) -> bool {
+        let Some(queue) = self.state.queue.get_mut(&source) else {
+            return false;
+        };
+        let before = queue.len();
+        queue.retain(|c| !matches!(&c.image, Image::File { path } if !path.exists()));
+        queue.len() < before
     }
 
     /// Takes the photo at `index` off `source`'s queue and downloads it.
@@ -382,7 +452,7 @@ impl Service {
             collections: &self.config.collections,
             username: &self.config.username,
             size: (width, height),
-            today: now(),
+            today: self.now(),
             favorites_dir: &favorites_dir,
             pexels_pages: self.state.pexels_pages,
             random,
@@ -445,7 +515,6 @@ mod tests {
     use super::*;
     use crate::service::test_support::{photo, screen, service};
     use crate::source::tests::png;
-    use crate::source::Image;
 
     #[test]
     fn small_unsplash_pool_prefers_photos_outside_the_current_set() {
@@ -517,6 +586,35 @@ mod tests {
         assert_eq!(svc.state.queue[&SourceId::Unsplash].len(), 2);
         let look = Look::read(&photo.file).unwrap();
         assert_eq!(svc.state.recent.last_like(&look), Some(0), "remembered");
+    }
+
+    /// #121: what a failed batch leaves to pick from is the queue without the
+    /// hidden photos and the ones in use.
+    #[test]
+    fn a_failed_batch_never_brings_back_a_hidden_photo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut svc = service(dir.path());
+        // Nothing answers there, and the photos are files.
+        svc.http = net::Http::with_bases([("Pexels", "http://127.0.0.1:1".into())].into());
+        svc.config.sources = vec![SourceId::Pexels];
+        svc.config.pexels_key = "unused-test-key".into();
+        let path = png(dir.path(), "image.png", 400, 300);
+        let queue = ["hidden", "current", "free"].map(|id| {
+            let image = Image::File { path: path.clone() };
+            crate::source::tests::candidate(SourceId::Pexels, id, image)
+        });
+        svc.state.queue.insert(SourceId::Pexels, queue.to_vec());
+        svc.state.current = Some(Set::single(photo(&svc, "current", None)));
+        svc.state.hidden = vec![crate::store::HiddenPhoto {
+            source: SourceId::Pexels,
+            id: "hidden".into(),
+        }];
+        let screens = [screen("1", 1000, 700)];
+
+        let (set, notes) = svc.fetch(&screens, false).unwrap();
+        assert_eq!(set.photos[0].id, "free");
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(svc.fetch(&screens, false).is_err(), "nothing else to use");
     }
 
     #[test]

@@ -183,6 +183,77 @@ fn rate_limited_source_rests_and_favorites_fill_in() {
     }
 }
 
+/// Pexels with `count` photos that each cover two thirds of the screen, as a
+/// 4000 pixel wide photo does on a 6016x3384 one: every pick asks for a new
+/// batch first. One is on screen, one is prefetched, the others are queued.
+fn photos_smaller_than_the_screen(count: usize) -> World {
+    let mut w = World::new(config(&[SourceId::Pexels]), vec![screen("1", 600, 338)]);
+    let photos: Vec<_> = (1..=count)
+        .map(|id| {
+            let image = format!("{}/images.pexels.com/photos/{id}/p.jpeg", w.api.url());
+            serde_json::json!({
+                "id": id, "width": 400, "height": 225, "url": "", "photographer": "Ann",
+                "photographer_url": "", "avg_color": null, "alt": null,
+                "src": {"original": image, "medium": image},
+            })
+        })
+        .collect();
+    let page = serde_json::json!({"total_results": count, "photos": photos});
+    w.api.reply(Route::PexelsCurated, &page.to_string());
+    assert_eq!(w.run(Command::Next(None)).error, None);
+    w
+}
+
+/// #121: a new batch would only have been nicer to have.
+#[test]
+fn queued_photos_are_used_while_new_batches_are_refused() {
+    for status in [429, 500] {
+        let mut w = photos_smaller_than_the_screen(7);
+        // Nothing is ready, so Next has to pick from the queue itself.
+        fs::remove_file(&w.state().next.unwrap().photos[0].file).unwrap();
+        w.api.status(Route::PexelsCurated, status);
+        let batches = w.api.to(Route::PexelsCurated).len();
+        let mut seen = vec![w.state().current.unwrap().photos[0].id.clone()];
+        for _ in 0..5 {
+            let snap = w.run(Command::Next(None));
+            assert_eq!((snap.error, snap.notice), (None, None), "HTTP {status}");
+            seen.push(snap.current[0].id.clone());
+        }
+        assert_eq!(seen[1..].iter().collect::<HashSet<_>>().len(), 5);
+        assert_eq!(
+            w.api.to(Route::PexelsCurated).len(),
+            batches + 1,
+            "asked once, then left alone until its rest is over"
+        );
+    }
+}
+
+/// Once the queue is used up, the source rests as one that failed always has:
+/// no more requests, and the others fill in.
+#[test]
+fn a_source_without_batches_rests_when_its_queue_is_used_up() {
+    let mut w = photos_smaller_than_the_screen(3);
+    w.api.status(Route::PexelsCurated, 429);
+    let batches = w.api.to(Route::PexelsCurated).len();
+    let mut shown = 0;
+    let error = loop {
+        match w.run(Command::Next(None)).error {
+            None => shown += 1,
+            Some(error) => break error,
+        }
+        assert!(shown < 10, "three photos can't last this long");
+    };
+    assert!(shown >= 2, "{shown} shown from the queue");
+    assert!(error.contains("trying again in 20 min"), "{error}");
+    assert_eq!(w.api.to(Route::PexelsCurated).len(), batches + 1);
+
+    w.add_favorites(&["Ann - a1.png"]);
+    let snap = w.run(Command::Next(None));
+    assert_eq!(snap.error, None);
+    assert_eq!(snap.current[0].source, "Favorites");
+    assert_eq!(w.api.to(Route::PexelsCurated).len(), batches + 1);
+}
+
 #[test]
 fn topics_are_resolved_once_and_skipped_for_collections() {
     let mut w = World::new(config(&[SourceId::Unsplash]), vec![screen("1", 160, 90)]);
@@ -315,6 +386,49 @@ fn per_display_refresh_changes_only_that_display() {
     assert_ne!(snap.current[0].id, shared);
 }
 
+/// Two displays with a favorite each, and the option for that just turned off.
+fn per_display_just_turned_off() -> World {
+    let mut w = World::new(
+        Config {
+            per_display: true,
+            ..config(&[SourceId::Favorites])
+        },
+        vec![at("1", 0), at("2", 160)],
+    );
+    w.add_favorites(&["a.png", "b.png", "c.png", "d.png", "e.png", "f.png"]);
+    w.run(Command::Next(None));
+    let snap = w.configure(|c| c.per_display = false);
+    assert_eq!(snap.current.len(), 2, "until the next rotation");
+    w
+}
+
+/// #119: the popover's refresh names a photo while it lists two.
+#[test]
+fn refresh_after_turning_per_display_off_gives_one_photo() {
+    for index in [0, 1] {
+        let mut w = per_display_just_turned_off();
+        let next = w.state().next.expect("a shared photo is prefetched");
+        let snap = w.run(Command::Next(Some(index)));
+        assert_eq!(snap.error, None);
+        assert_eq!(snap.current.len(), 1);
+        assert_eq!(w.state().current, Some(next), "the prefetched one");
+        assert!(matches!(w.applied().last(), Some(Layout::Same(_))));
+    }
+}
+
+#[test]
+fn hiding_after_turning_per_display_off_gives_one_photo() {
+    for index in [0, 1] {
+        let mut w = per_display_just_turned_off();
+        let (hidden, snap) = hide(&mut w, index);
+        assert_eq!((snap.error, snap.hidden_count), (None, 1));
+        assert_eq!(snap.current.len(), 1);
+        assert_eq!(snap.current[0].display, None);
+        assert!(!chosen(&w).contains(&hidden));
+        assert_eq!(w.cached_files(), kept(&w));
+    }
+}
+
 #[test]
 fn per_display_refresh_without_a_ready_photo_skips_current_and_prefetched() {
     // Favorites cover only half of the second display, so every pick for it
@@ -391,6 +505,145 @@ fn display_hotplug_re_places_the_current_photos() {
     assert_eq!(w.applied().len(), 2);
 }
 
+fn at(id: &str, x: i32) -> Display {
+    Display {
+        x,
+        ..screen(id, 160, 90)
+    }
+}
+
+/// Two displays with a favorite each.
+fn a_favorite_on_each_of_two_displays() -> World {
+    let mut w = World::new(
+        Config {
+            per_display: true,
+            ..config(&[SourceId::Favorites])
+        },
+        vec![at("1", 0), at("2", 160)],
+    );
+    w.add_favorites(&["a.png", "b.png", "c.png", "d.png"]);
+    assert_eq!(w.run(Command::Next(None)).error, None);
+    w
+}
+
+/// #111: what counts is the displays the wallpaper was placed for, not the
+/// ones this run of the app has seen.
+#[test]
+fn a_display_unplugged_while_the_app_was_closed_is_noticed_at_startup() {
+    let w = a_favorite_on_each_of_two_displays();
+    *w.screens.lock().unwrap() = vec![at("1", 0)];
+    let mut w = w.restart();
+    for _ in 0..3 {
+        w.run(Command::Tick);
+    }
+    let applied = w.applied();
+    assert_eq!(applied.len(), 1, "placed again once for the one display");
+    assert_eq!(applied[0], w.state().current.unwrap().layout());
+    assert_eq!(w.cached_files(), kept(&w));
+}
+
+#[test]
+fn a_failed_next_does_not_hide_a_display_change() {
+    let mut w = World::new(
+        Config {
+            per_display: true,
+            ..config(&[SourceId::Pexels])
+        },
+        vec![at("1", 0), at("2", 160)],
+    );
+    w.run(Command::Next(None));
+    let before = w.applied().len();
+    w.screens.lock().unwrap().push(at("3", 320));
+    for route in [Route::PexelsCurated, Route::PexelsSearch, Route::Image] {
+        w.api.status(route, 500);
+    }
+    assert!(w.run(Command::Next(None)).error.is_some());
+    for _ in 0..3 {
+        w.run(Command::Tick);
+    }
+    assert_eq!(w.applied().len(), before + 1, "the third display, once");
+}
+
+/// Whatever their scale, and in whatever order the system lists them.
+#[test]
+fn starting_with_the_same_displays_places_nothing() {
+    for scale in [
+        1.0,
+        1.25,
+        4.0 / 3.0,
+        1.7518248558044434,
+        2.0 / 3.0,
+        0.1 + 0.2,
+    ] {
+        let mut w = a_favorite_on_each_of_two_displays();
+        for display in w.screens.lock().unwrap().iter_mut() {
+            display.scale = scale;
+            display.layout_scale = Some(1.0 / scale);
+        }
+        w.run(Command::Tick);
+        w.screens.lock().unwrap().reverse();
+        let mut w = w.restart();
+        for _ in 0..3 {
+            w.run(Command::Tick);
+        }
+        assert!(w.applied().is_empty(), "scale {scale}: {:?}", w.applied());
+    }
+}
+
+#[test]
+fn a_placement_that_failed_is_tried_again_on_the_next_tick() {
+    let mut w = a_favorite_on_each_of_two_displays();
+    let before = w.applied().len();
+    let shown = w.state().current.unwrap();
+    w.screens.lock().unwrap().pop();
+    w.apply_fails.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert!(w.run(Command::Tick).error.unwrap().contains("no display"));
+        assert_eq!(w.state().current.as_ref(), Some(&shown));
+        assert_eq!(w.cached_files(), kept(&w), "a failed try leaves no files");
+    }
+    // Displays that can't be listed are unknown, not gone.
+    w.apply_fails.store(false, Ordering::SeqCst);
+    let live = std::mem::take(&mut *w.screens.lock().unwrap());
+    w.run(Command::Tick);
+    assert_eq!(w.applied().len(), before);
+
+    *w.screens.lock().unwrap() = live;
+    let snap = w.run(Command::Tick);
+    assert_eq!(snap.error, None, "the error went with its cause");
+    assert_eq!(w.applied().len(), before + 1);
+    w.run(Command::Tick);
+    assert_eq!(w.applied().len(), before + 1);
+}
+
+/// A state file from 0.3.2 doesn't say what the wallpaper was placed for: it
+/// is placed once, and nothing else in the file is lost.
+#[test]
+fn a_state_file_without_the_displays_places_the_photos_once() {
+    let mut w = World::new(config(&[SourceId::Unsplash]), vec![screen("1", 160, 90)]);
+    w.run(Command::Next(None));
+    hide(&mut w, 0);
+    let before = w.state();
+    let file = w.paths.state_file.clone();
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    saved.as_object_mut().unwrap().remove("placed_for");
+    fs::write(&file, saved.to_string()).unwrap();
+
+    let mut w = w.restart();
+    w.run(Command::Tick);
+    w.run(Command::Tick);
+
+    assert_eq!(w.applied(), [before.current.as_ref().unwrap().layout()]);
+    let state = w.state();
+    assert_eq!(state.next, before.next);
+    assert_eq!(state.queue, before.queue);
+    assert_eq!((state.hidden.len(), state.hidden), (1, before.hidden));
+    let mut w = w.restart();
+    w.run(Command::Tick);
+    assert!(w.applied().is_empty(), "remembered from then on");
+}
+
 #[test]
 fn changing_sources_drops_the_prefetched_photo() {
     let mut w = World::new(config(&[SourceId::Unsplash]), vec![screen("1", 160, 90)]);
@@ -417,6 +670,106 @@ fn changing_sources_drops_the_prefetched_photo() {
     assert_eq!(w.state().next.unwrap().photos[0].source, SourceId::Unsplash);
     let snap = w.run(Command::Next(None));
     assert_eq!(snap.current[0].source, "Unsplash");
+}
+
+const HOUR: i64 = 3600;
+const YEAR: i64 = 365 * 24 * HOUR;
+
+/// #117: a rotation time that hasn't come yet can't be right.
+#[test]
+fn a_clock_that_was_ahead_does_not_stop_rotation() {
+    let mut w = World::new(
+        Config {
+            interval_minutes: 60,
+            ..config(&[SourceId::Favorites])
+        },
+        vec![screen("1", 160, 90)],
+    );
+    w.add_favorites(&["a.png", "b.png"]);
+    w.run(Command::Next(None));
+    // As saved by a rotation while the clock was a year ahead.
+    let mut state = w.state();
+    state.last_rotated = rotator_core::now() + YEAR as u64;
+    state.save(&w.paths.state_file).unwrap();
+    let mut w = w.restart();
+    let snap = w.run(Command::Tick);
+    assert!(snap.next_rotation_at.unwrap() <= rotator_core::now() + 3600);
+    assert!(w.state().last_rotated <= rotator_core::now(), "and saved");
+}
+
+#[test]
+fn a_clock_that_jumps_causes_one_early_rotation_at_most() {
+    let mut w = World::new(
+        Config {
+            interval_minutes: 60,
+            ..config(&[SourceId::Favorites])
+        },
+        vec![screen("1", 160, 90)],
+    );
+    w.add_favorites(&["a.png", "b.png", "c.png"]);
+    // Rotations after each jump, in ticks that take no time.
+    for (ahead, rotations) in [
+        (0, 1), // the first photo
+        (YEAR, 1),
+        (0, 0),
+        (HOUR - 60, 0),
+        (HOUR + 1, 1), // one interval after the clock was put right
+        (-YEAR, 0),
+        (HOUR - YEAR - 60, 0),
+        (HOUR - YEAR + 1, 1),
+        (0, 1),
+    ] {
+        w.clock_ahead.store(ahead, Ordering::SeqCst);
+        let before = w.applied().len();
+        for _ in 0..4 {
+            w.run(Command::Tick);
+        }
+        assert_eq!(w.applied().len() - before, rotations, "{ahead} s ahead");
+        let clock = rotator_core::now().saturating_add_signed(ahead);
+        assert!(w.svc.snapshot().next_rotation_at.unwrap() <= clock + 3600);
+    }
+}
+
+/// Waits that began while the clock was ahead last no longer than usual once
+/// it is right again, and no shorter: the source isn't asked at once.
+#[test]
+fn waits_from_the_future_are_not_longer_than_usual() {
+    let minutes = |w: &World, m: i64| w.clock_ahead.store(m * 60 + 1, Ordering::SeqCst);
+
+    // Ticks retry 15 minutes after a failure, and the source rests for 10.
+    let mut w = World::new(config(&[SourceId::Pexels]), vec![screen("1", 160, 90)]);
+    w.clock_ahead.store(YEAR, Ordering::SeqCst);
+    w.api.status(Route::PexelsCurated, 500);
+    assert!(w.run(Command::Tick).error.is_some());
+    w.api.status(Route::PexelsCurated, 200);
+    let asked = w.api.requests().len();
+    for m in [0, 14] {
+        minutes(&w, m);
+        w.run(Command::Tick);
+        assert_eq!(w.api.requests().len(), asked, "{m} minutes");
+    }
+    minutes(&w, 15);
+    assert_eq!(w.run(Command::Tick).current.len(), 1, "15 minutes");
+
+    // A rate-limited source rests for 20, also when only batches are refused.
+    let mut empty = World::new(config(&[SourceId::Pexels]), vec![screen("1", 160, 90)]);
+    empty.clock_ahead.store(YEAR, Ordering::SeqCst);
+    let queued = photos_smaller_than_the_screen(9);
+    queued.clock_ahead.store(YEAR, Ordering::SeqCst);
+    for w in [&mut empty, &mut { queued }] {
+        w.api.status(Route::PexelsCurated, 429);
+        w.run(Command::Next(None));
+        let asked = w.api.to(Route::PexelsCurated).len();
+        for m in [0, 19] {
+            minutes(w, m);
+            w.run(Command::Next(None));
+            assert_eq!(w.api.to(Route::PexelsCurated).len(), asked, "{m} minutes");
+        }
+        w.api.status(Route::PexelsCurated, 200);
+        minutes(w, 20);
+        assert_eq!(w.run(Command::Next(None)).error, None);
+        assert!(w.api.to(Route::PexelsCurated).len() > asked, "20 minutes");
+    }
 }
 
 #[test]
@@ -522,6 +875,115 @@ fn rotates_through_favorites_without_the_network() {
     let snap = w.run(Command::Favorite(Some(0)));
     assert_eq!(snap.notice.as_deref(), Some("Already in your favorites"));
     assert!(w.api.requests().is_empty());
+}
+
+fn delete_favorites(w: &World) {
+    for file in fs::read_dir(w.favorites_dir()).unwrap() {
+        fs::remove_file(file.unwrap().path()).unwrap();
+    }
+}
+
+/// Thirty favorites, all queued, with one shown and one prefetched.
+fn thirty_favorites() -> World {
+    let mut w = World::new(config(&[SourceId::Favorites]), vec![screen("1", 160, 90)]);
+    let old: Vec<String> = (0..30).map(|i| format!("old{i}.png")).collect();
+    w.add_favorites(&old.iter().map(String::as_str).collect::<Vec<_>>());
+    w.run(Command::Next(None));
+    w
+}
+
+/// #115: a deleted file isn't a failed try, and the folder is listed again.
+#[test]
+fn many_deleted_favorites_do_not_stop_rotation() {
+    let mut w = thirty_favorites();
+    delete_favorites(&w);
+    w.add_favorites(&["new1.png", "new2.png", "new3.png"]);
+    w.run(Command::Next(None)); // the prefetched one, already in the cache
+    let mut seen = HashSet::new();
+    for _ in 0..3 {
+        let snap = w.run(Command::Next(None));
+        assert_eq!(snap.error, None);
+        let id = snap.current[0].id.clone();
+        assert!(id.starts_with("fav-new"), "{id}");
+        seen.insert(id);
+    }
+    assert_eq!(seen.len(), 3, "each new favorite once");
+}
+
+/// One file gone is reason enough to look: the user is changing the folder.
+#[test]
+fn a_renamed_favorite_is_found_under_its_new_name() {
+    let mut w = thirty_favorites();
+    let state = w.state();
+    let (shown, next) = current_and_next(&w);
+    let renamed = state.queue[&SourceId::Favorites]
+        .iter()
+        .find(|c| c.id != shown && c.id != next)
+        .unwrap();
+    let name = renamed.id.strip_prefix("fav-").unwrap();
+    fs::rename(
+        w.favorites_dir().join(name),
+        w.favorites_dir().join("renamed.png"),
+    )
+    .unwrap();
+    w.run(Command::Next(None));
+    let queue = &w.state().queue[&SourceId::Favorites];
+    let queued = |id: &str| queue.iter().filter(|c| c.id == id).count();
+    let next = current_and_next(&w).1;
+    assert_eq!(queued(&renamed.id), 0);
+    assert_eq!(
+        queued("fav-renamed.png") + usize::from(next == "fav-renamed.png"),
+        1
+    );
+}
+
+#[test]
+fn an_emptied_favorites_folder_says_so() {
+    let mut w = thirty_favorites();
+    delete_favorites(&w);
+    w.run(Command::Next(None)); // the prefetched one, already in the cache
+    let snap = w.run(Command::Next(None));
+    assert_eq!(
+        snap.error.as_deref(),
+        Some("the favorites folder is empty: save some favorites first")
+    );
+}
+
+/// A file that is there but can't be read is a failed try as before, so a
+/// folder full of them ends in an error and not in a loop.
+#[test]
+fn unreadable_favorites_still_count_as_failed_tries() {
+    let mut w = World::new(config(&[SourceId::Favorites]), vec![screen("1", 160, 90)]);
+    let names: Vec<String> = (0..8).map(|i| format!("cut{i}.png")).collect();
+    w.add_favorites(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    for name in &names {
+        let file = w.favorites_dir().join(name);
+        let whole = fs::read(&file).unwrap();
+        // The header, with the size, is intact; the picture isn't.
+        fs::write(&file, &whole[..60]).unwrap();
+    }
+    let snap = w.run(Command::Next(None));
+    assert!(snap.error.is_some());
+    assert_eq!(log_text(&w.paths).matches("skipped fav-cut").count(), 3);
+}
+
+#[test]
+fn a_hidden_favorite_stays_hidden_when_the_folder_is_listed_again() {
+    let mut w = thirty_favorites();
+    let (hidden, _) = hide(&mut w, 0);
+    let keep = hidden.strip_prefix("fav-").unwrap().to_string();
+    let file = w.favorites_dir().join(&keep);
+    let photo = fs::read(&file).unwrap();
+    delete_favorites(&w);
+    fs::write(&file, photo).unwrap();
+    w.add_favorites(&["new1.png", "new2.png"]);
+    w.run(Command::Next(None)); // the prefetched one, already in the cache
+    for _ in 0..5 {
+        let snap = w.run(Command::Next(None));
+        assert_eq!(snap.error, None);
+        assert!(snap.current[0].id.starts_with("fav-new"));
+        assert!(!chosen(&w).contains(&hidden));
+    }
 }
 
 #[test]
@@ -876,6 +1338,29 @@ fn a_cap_smaller_than_two_sets_does_not_refetch_every_tick() {
 
 /// 11 MB per photo: one set fits under a 20 MB cap, two don't.
 const HEAVY: usize = 11 * 1024 * 1024;
+
+/// #118: when a source has a single photo, the prefetched photo is the one on
+/// screen. It is one file, so it counts once and there is nothing to delete.
+#[test]
+fn cleanup_never_deletes_a_current_file_the_prefetch_shares() {
+    let mut w = World::new(
+        Config {
+            cache_cap_mb: 20,
+            ..config(&[SourceId::Pexels])
+        },
+        vec![screen("1", 160, 90)],
+    );
+    w.api.pad_images(HEAVY);
+    w.run(Command::Next(None));
+    let state = w.state();
+    let current = state.current.unwrap();
+    assert!(
+        current.photos[0].file.exists(),
+        "cleanup deleted the photo on screen"
+    );
+    assert_eq!(state.next, Some(current));
+    assert!(!log_text(&w.paths).contains("cleanup removed"));
+}
 
 #[test]
 fn a_cap_smaller_than_two_sets_fetches_on_demand_until_it_is_raised() {
@@ -1321,7 +1806,8 @@ fn a_valid_state_file_cleans_up_stale_images_at_startup() {
     let (files, applied) = w.start_up();
 
     assert_eq!(names(&files), ["cur.jpg"]);
-    assert!(applied.is_empty());
+    // The file doesn't say which displays it was placed for (#111).
+    assert_eq!(applied, [Layout::Same(files[0].clone())]);
 }
 
 /// A Retina panel (scale 2), an external monitor (scale 1) and a rotated

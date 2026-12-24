@@ -117,6 +117,22 @@ pub fn covering(displays: &[Display]) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
+/// Whether two lists name the same displays in the same places, in any order.
+/// Scales may differ by what saving them as text rounds off.
+pub fn same_displays(a: &[Display], b: &[Display]) -> bool {
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    let same = |a: &Display, b: &Display| {
+        a.id == b.id
+            && (a.x, a.y, a.width, a.height) == (b.x, b.y, b.width, b.height)
+            && near(a.scale, b.scale)
+            && match (a.layout_scale, b.layout_scale) {
+                (Some(a), Some(b)) => near(a, b),
+                (a, b) => a == b,
+            }
+    };
+    a.len() == b.len() && a.iter().all(|a| b.iter().any(|b| same(a, b)))
+}
+
 /// Hidden photos the state remembers; the oldest go first. A limit, so the
 /// saved state can't grow for ever.
 pub const HIDDEN_LIMIT: usize = 2000;
@@ -138,6 +154,9 @@ pub struct State {
     /// Downloaded ahead of time so "Next" is instant.
     #[serde(deserialize_with = "set_or_photo")]
     pub next: Option<Set>,
+    /// The displays `current` was last placed for, once the system accepted
+    /// it. Empty if that isn't known. Compare with [`same_displays`].
+    pub placed_for: Vec<Display>,
     pub last_rotated: u64,
     /// Topic slug to Unsplash topic ID.
     pub topic_ids: BTreeMap<String, String>,
@@ -253,8 +272,8 @@ pub struct CleanupReport {
 }
 
 /// Deletes every image except the current and prefetched sets, then drops
-/// the prefetched set too if the cache is still over `cap_bytes`. The
-/// current set is never deleted. Deletes nothing while the state says
+/// the prefetched set too if the cache is still over `cap_bytes`. No file of
+/// the current set is ever deleted. Deletes nothing while the state says
 /// `keep_cache`.
 pub fn cleanup(images_dir: &Path, state: &mut State, cap_bytes: u64) -> Result<CleanupReport> {
     let mut report = CleanupReport::default();
@@ -287,24 +306,28 @@ pub fn cleanup(images_dir: &Path, state: &mut State, cap_bytes: u64) -> Result<C
         }
     }
 
-    let size_of = |set: &Option<Set>| -> u64 {
-        set.iter()
-            .flat_map(Set::files)
-            .filter_map(|f| fs::metadata(f).ok())
-            .map(|m| m.len())
-            .sum()
+    // A small source repeats photos, so both sets can use one file: it counts
+    // once, and it stays as long as the current set needs it.
+    let size = |file: &Path| fs::metadata(file).map_or(0, |m| m.len());
+    let files_of = |set: &Option<Set>| -> HashSet<PathBuf> {
+        let files = set.iter().flat_map(Set::files);
+        files.map(Path::to_path_buf).collect()
     };
-    if size_of(&state.current) + size_of(&state.next) > cap_bytes {
-        if let Some(next) = state.next.take() {
-            for file in next.files() {
-                let size = fs::metadata(file).map(|m| m.len()).unwrap_or(0);
-                if fs::remove_file(file).is_ok() {
-                    report.removed_files += 1;
-                    report.removed_bytes += size;
-                }
+    let current = files_of(&state.current);
+    let mut only_next = files_of(&state.next);
+    only_next.retain(|file| !current.contains(file));
+    let total = |files: &HashSet<PathBuf>| files.iter().map(|f| size(f)).sum::<u64>();
+    let freed = total(&only_next);
+    if freed > 0 && total(&current) + freed > cap_bytes {
+        state.next = None;
+        for file in only_next {
+            let size = size(&file);
+            if fs::remove_file(&file).is_ok() {
+                report.removed_files += 1;
+                report.removed_bytes += size;
             }
-            report.dropped_next = true;
         }
+        report.dropped_next = true;
     }
     Ok(report)
 }
@@ -390,6 +413,51 @@ mod tests {
         let report = cleanup(dir.path(), &mut state, 100).unwrap();
         assert_eq!(report, CleanupReport::default());
         assert!(dir.path().join("cur.jpg").exists());
+    }
+
+    /// #118: a small source repeats photos, so the two sets can share files.
+    #[test]
+    fn dropping_next_leaves_the_files_current_shares_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = |ids: [&str; 2]| Set {
+            photos: ids.map(|id| wallpaper(dir.path(), id, 400)).to_vec(),
+            spanned: None,
+        };
+        let current = set(["a", "shared"]);
+        let mut state = State {
+            current: Some(current.clone()),
+            next: Some(set(["shared", "b"])),
+            ..State::default()
+        };
+        // Three files of 400 bytes.
+        let report = cleanup(dir.path(), &mut state, 1200).unwrap();
+        assert_eq!(report, CleanupReport::default(), "each counted once");
+        assert!(state.next.is_some());
+
+        let report = cleanup(dir.path(), &mut state, 1199).unwrap();
+        assert!(report.dropped_next && state.next.is_none());
+        assert_eq!((report.removed_files, report.removed_bytes), (1, 400));
+        assert!(current.on_disk());
+        assert!(!dir.path().join("b.jpg").exists());
+    }
+
+    #[test]
+    fn a_next_set_without_files_of_its_own_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = one(dir.path(), "only", 600);
+        let mut state = State {
+            current: shared.clone(),
+            next: shared,
+            ..State::default()
+        };
+        // Under the cap when counted once, and over it: dropping the set
+        // would free nothing.
+        for cap in [1000, 100] {
+            let report = cleanup(dir.path(), &mut state, cap).unwrap();
+            assert_eq!(report, CleanupReport::default(), "cap {cap}");
+            assert!(state.current.as_ref().unwrap().on_disk());
+            assert_eq!(state.next, state.current);
+        }
     }
 
     #[test]
@@ -532,6 +600,32 @@ mod tests {
         );
         assert!(!shared.fits(&live, true));
         assert_eq!(covering(&[display("0", 0)]), None);
+    }
+
+    #[test]
+    fn the_same_displays_are_recognized_in_any_order() {
+        let (one, two) = (display("1", 2000), display("2", 3000));
+        let both = [one.clone(), two.clone()];
+        assert!(same_displays(&both, &[two.clone(), one.clone()]));
+        assert!(!same_displays(&both, &both[..1]) && !same_displays(&[], &both));
+        let changes: [fn(&mut Display); 5] = [
+            |d| d.id = "3".into(),
+            |d| d.x = 1,
+            |d| d.height = 999,
+            |d| d.scale = 1.25,
+            |d| d.layout_scale = Some(1.0),
+        ];
+        for change in changes {
+            let mut other = both.clone();
+            change(&mut other[1]);
+            assert!(!same_displays(&both, &other), "{other:?}");
+        }
+        // Only the rounding of saved numbers is forgiven.
+        let near = Display {
+            scale: 1.0 + f64::EPSILON,
+            ..one
+        };
+        assert!(same_displays(&[near, two], &both));
     }
 
     #[test]
