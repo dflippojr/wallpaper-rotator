@@ -1,0 +1,434 @@
+//! `install.sh --uninstall` removes the folders the app really uses and
+//! nothing else (#120).
+//!
+//! Every run is in a throwaway folder: HOME and every XDG variable point
+//! into it or, where a test is about that, are unset or no path at all. The
+//! PATH holds a few plain tools and harmless stand-ins, so the script can't
+//! find sudo, apt-get or the real pkill.
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const CONFIG: &str = "XDG_CONFIG_HOME";
+const DATA: &str = "XDG_DATA_HOME";
+const CACHE: &str = "XDG_CACHE_HOME";
+
+/// What a file in the sandbox is, which is also its content.
+const SETTINGS: &str = "settings";
+const CACHED: &str = "cache";
+const KEEP: &str = "not the uninstaller's";
+
+struct Sandbox {
+    dir: tempfile::TempDir,
+    home: PathBuf,
+    vars: BTreeMap<&'static str, String>,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        Self::with_home("home")
+    }
+
+    fn with_home(home: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join(home);
+        for folder in [
+            &home,
+            &root.join("bin"),
+            &root.join("cwd"),
+            &root.join("tmp"),
+        ] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let path = std::env::var_os("PATH").unwrap();
+        for tool in [
+            "cat", "dirname", "grep", "ls", "mktemp", "rm", "sed", "tail",
+        ] {
+            let real = std::env::split_paths(&path)
+                .map(|p| p.join(tool))
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| panic!("{tool} is not installed"));
+            symlink(real, root.join("bin").join(tool)).unwrap();
+        }
+        // The Linux part of the script, on a Mac too.
+        for (name, body) in [
+            ("uname", "echo Linux"),
+            ("pkill", ""),
+            ("gsettings", "exit 1"),
+        ] {
+            let file = root.join("bin").join(name);
+            fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Self {
+            home,
+            vars: BTreeMap::new(),
+            dir,
+        }
+    }
+
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Points `var` at the folder `name` in the sandbox.
+    fn point(&mut self, var: &'static str, name: &str) -> PathBuf {
+        let folder = self.root().join(name);
+        self.vars.insert(var, folder.to_str().unwrap().into());
+        folder
+    }
+
+    fn put(&self, file: &Path, what: &str) {
+        assert!(file.starts_with(self.root()), "{}", file.display());
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, what).unwrap();
+    }
+
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let root = self.root();
+        assert!(self.home.starts_with(root));
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("PATH", root.join("bin"))
+            .env("TMPDIR", root.join("tmp"))
+            .env("XDG_STATE_HOME", root.join("xdg/state"))
+            .env("XDG_RUNTIME_DIR", root.join("xdg/runtime"))
+            .env("XDG_CONFIG_DIRS", root.join("xdg/config-dirs"))
+            .env("XDG_DATA_DIRS", root.join("xdg/data-dirs"))
+            .envs(&self.vars)
+            // Where a relative value would lead, if it were used.
+            .current_dir(root.join("cwd"));
+        command
+    }
+
+    /// Runs `install.sh --uninstall` with `args`; returns what it printed.
+    fn uninstall(&self, args: &[&str]) -> String {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
+        let output = self
+            .command("/bin/bash")
+            .arg(script)
+            .arg("--uninstall")
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{:?}: {text}", self.vars);
+        text
+    }
+
+    /// The paths a dry run says it would delete, in order.
+    fn listed(&self, args: &[&str]) -> Vec<PathBuf> {
+        let before = self.files();
+        let text = self.uninstall(&[args, &["--dry-run"]].concat());
+        assert_eq!(self.files(), before, "a dry run changed something");
+        text.lines()
+            .filter_map(|l| l.trim().strip_prefix("would run: rm -rf "))
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    /// Every file but the tools, with what it is.
+    fn files(&self) -> BTreeMap<PathBuf, String> {
+        let mut files = BTreeMap::new();
+        let mut folders = vec![self.root().to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path == self.root().join("bin") {
+                } else if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    files.insert(path.clone(), fs::read_to_string(path).unwrap());
+                }
+            }
+        }
+        files
+    }
+
+    /// Uninstalls for real and checks that every file of the kinds in `gone`
+    /// is deleted and every other file is as it was.
+    fn uninstalls_only(&self, args: &[&str], gone: &[&str]) {
+        let mut expected = self.files();
+        expected.retain(|_, what| !gone.contains(&what.as_str()));
+        let text = self.uninstall(args);
+        assert_eq!(self.files(), expected, "{args:?} {:?}\n{text}", self.vars);
+    }
+}
+
+/// The dry run in the issue.
+#[test]
+fn the_folders_the_xdg_variables_name_are_listed() {
+    let mut s = Sandbox::new();
+    let folders = [(CONFIG, "conf"), (DATA, "data"), (CACHE, "cache")]
+        .map(|(var, name)| s.point(var, name).join("wallpaperrotator"));
+    let [config, data, cache] = &folders;
+    s.put(&config.join("config.toml"), SETTINGS);
+    s.put(&data.join("state.json"), SETTINGS);
+    s.put(&cache.join("images/a.jpg"), CACHED);
+
+    assert_eq!(
+        s.listed(&["--purge"]),
+        [cache.clone(), config.clone(), data.clone()]
+    );
+    assert_eq!(s.listed(&[]), [cache.clone()]);
+
+    s.uninstalls_only(&[], &[CACHED]);
+    s.uninstalls_only(&["--purge"], &[SETTINGS]);
+}
+
+/// Everything the script has always removed, as it has always listed it.
+fn default_install(s: &Sandbox) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let paths = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(|n| s.home.join(n)).collect() };
+    let app = paths(&[
+        ".config/autostart/Wallpaper Rotator.desktop",
+        ".local/bin/wallpaper-rotator",
+        ".local/share/applications/wallpaper-rotator.desktop",
+        ".local/share/wallpaper-rotator",
+        ".cache/wallpaperrotator",
+        ".cache/dev.dflippojr.wallpaper-rotator",
+        ".local/share/dev.dflippojr.wallpaper-rotator",
+    ]);
+    let settings = paths(&[".config/wallpaperrotator", ".local/share/wallpaperrotator"]);
+    for file in &app[..3] {
+        s.put(file, CACHED);
+    }
+    for folder in &app[3..] {
+        s.put(&folder.join("file"), CACHED);
+    }
+    for folder in &settings {
+        s.put(&folder.join("file"), SETTINGS);
+    }
+    for other in [
+        "Pictures/Wallpaper Favorites/a.jpg",
+        ".config/other/wallpaperrotator.txt",
+        ".local/share/wallpaperrotator2/file",
+        ".cache/other",
+    ] {
+        s.put(&s.home.join(other), KEEP);
+    }
+    (app, settings)
+}
+
+/// Unset, empty and relative values all mean the default folders, as they do
+/// for the app. None of them adds a folder to delete.
+#[test]
+fn values_that_are_not_absolute_paths_mean_the_default_folders() {
+    for value in [
+        None,
+        Some(""),
+        Some(" "),
+        Some("."),
+        Some(".."),
+        Some("relative"),
+        Some("~/tilde"),
+        Some("$HOME"),
+        Some("*"),
+        Some("-rf"),
+    ] {
+        let mut s = Sandbox::new();
+        let (app, settings) = default_install(&s);
+        // Where the value would lead from the current folder.
+        for base in ["", "relative", "~/tilde", "$HOME", "-rf", " "] {
+            let folder = s.root().join("cwd").join(base).join("wallpaperrotator");
+            s.put(&folder.join("file"), KEEP);
+        }
+        s.put(&s.root().join("wallpaperrotator/file"), KEEP);
+        for var in [CONFIG, DATA, CACHE] {
+            if let Some(value) = value {
+                s.vars.insert(var, value.into());
+            }
+        }
+        assert_eq!(s.listed(&[]), app, "{value:?}");
+        assert_eq!(
+            s.listed(&["--purge"]),
+            [app, settings].concat(),
+            "{value:?}"
+        );
+        s.uninstalls_only(&["--purge"], &[CACHED, SETTINGS]);
+    }
+}
+
+/// A folder with a space or another special character in its name is one path.
+#[test]
+fn special_characters_in_a_path_never_make_it_another_path() {
+    for name in [
+        "my files",
+        " ",
+        "a * b",
+        "tab\tand\nnewline",
+        "back\\nslash",
+        "quo'te\"s",
+    ] {
+        // In the variables, and in HOME with the default folders.
+        for in_home in [false, true] {
+            let mut s = if in_home {
+                Sandbox::with_home(&format!("{name}/home"))
+            } else {
+                Sandbox::new()
+            };
+            let bases = if in_home {
+                [".config", ".local/share", ".cache"].map(|base| s.home.join(base))
+            } else {
+                [(CONFIG, "c"), (DATA, "d"), (CACHE, "e")]
+                    .map(|(var, base)| s.point(var, &format!("{name}/{base}")))
+            };
+            for (base, what) in bases.iter().zip([SETTINGS, SETTINGS, CACHED]) {
+                s.put(&base.join("wallpaperrotator/file"), what);
+                s.put(&base.join("other/file"), KEEP);
+            }
+            // What the parts of a split or expanded path would name.
+            for part in ["my", "files", "a", "b", "tab", "back", "quo"] {
+                s.put(&s.root().join(part).join("file"), KEEP);
+                s.put(&s.root().join("cwd").join(part).join("file"), KEEP);
+            }
+            s.put(&s.root().join("cwd/files/c/wallpaperrotator/file"), KEEP);
+            s.uninstalls_only(&["--purge"], &[SETTINGS, CACHED]);
+        }
+    }
+}
+
+/// Without a Pictures folder the app keeps favorites in its data folder, and
+/// the config can put them in any folder.
+#[test]
+fn favorites_inside_an_app_folder_stay() {
+    for (folder, set_in_config) in [
+        ("data/wallpaperrotator/Wallpaper Favorites", false),
+        ("data/wallpaperrotator/mine/deeper", true),
+        ("conf/wallpaperrotator/mine", true),
+        ("cache/wallpaperrotator/images/mine", true),
+        ("cache/wallpaperrotator", true),
+        ("elsewhere", true),
+    ] {
+        let mut s = Sandbox::new();
+        let config = s.point(CONFIG, "conf").join("wallpaperrotator");
+        let data = s.point(DATA, "data").join("wallpaperrotator");
+        let cache = s.point(CACHE, "cache").join("wallpaperrotator");
+        let favorites = s.root().join(folder);
+        // Both are settings; only the second has a favorites folder in it.
+        let text = format!(
+            "access_key = \"k\"\nfavorites_dir = \"{}\" # mine\n",
+            favorites.display()
+        );
+        let toml = if set_in_config {
+            text.as_str()
+        } else {
+            SETTINGS
+        };
+        s.put(&config.join("config.toml"), toml);
+        s.put(&data.join("state.json"), SETTINGS);
+        s.put(
+            &cache.join("other/a.jpg"),
+            if favorites == cache { KEEP } else { CACHED },
+        );
+        s.put(&favorites.join("photo.jpg"), KEEP);
+        s.put(&favorites.join(".hidden/photo.jpg"), KEEP);
+
+        let listed = s.listed(&["--purge"]);
+        assert!(
+            listed
+                .iter()
+                .all(|p| !favorites.starts_with(p) && !p.starts_with(&favorites)),
+            "{folder}: {listed:?}"
+        );
+        s.uninstalls_only(&["--purge"], &[CACHED, SETTINGS, toml]);
+    }
+}
+
+/// The variables may name one folder, or one inside another. Without --purge
+/// the settings still stay.
+#[test]
+fn settings_stay_without_purge_when_the_folders_overlap() {
+    for (config, data, cache) in [
+        ("all", "all", "all"),
+        ("one", "one", "two"),
+        ("two", "one", "two"),
+        ("all/wallpaperrotator", "all/wallpaperrotator/images", "all"),
+        ("all", "all/wallpaperrotator", "all/wallpaperrotator"),
+    ] {
+        let mut s = Sandbox::new();
+        let config = s.point(CONFIG, config).join("wallpaperrotator");
+        let data = s.point(DATA, data).join("wallpaperrotator");
+        let cache = s.point(CACHE, cache).join("wallpaperrotator");
+        s.put(&config.join("config.toml"), SETTINGS);
+        s.put(&data.join("state.json"), SETTINGS);
+        s.put(&cache.join("images/a.jpg"), CACHED);
+        s.uninstalls_only(&[], &[CACHED]);
+        s.uninstalls_only(&["--purge"], &[SETTINGS]);
+    }
+}
+
+/// Folders from before a variable was set aren't the app's any more. They
+/// stay, and the script says so rather than leaving a key behind in silence.
+#[test]
+fn app_folders_no_longer_in_use_stay_and_are_named() {
+    let mut s = Sandbox::new();
+    let used = s.point(CONFIG, "conf").join("wallpaperrotator");
+    let old = s.home.join(".config/wallpaperrotator");
+    s.put(&used.join("config.toml"), SETTINGS);
+    s.put(&old.join("config.toml"), KEEP);
+    let left = format!("Not removed: {}", old.display());
+
+    assert!(!s.uninstall(&[]).contains(&left), "settings stay anyway");
+    assert!(s.uninstall(&["--purge", "--dry-run"]).contains(&left));
+    let text = s.uninstall(&["--purge"]);
+    assert!(text.contains(&left), "{text}");
+    assert!(old.join("config.toml").exists() && !used.exists());
+}
+
+/// The class of bug behind #120: the script works out on its own where the
+/// app keeps its files. Whatever the variables hold, what the app's own
+/// `paths` command names is what gets removed, except the favorites.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_script_and_the_app_agree_on_every_folder() {
+    let values = [
+        None,
+        Some(""),
+        Some("relative"),
+        Some("/one"),
+        Some("/two words/"),
+    ];
+    for config in values {
+        for data in values {
+            for cache in values {
+                let mut s = Sandbox::new();
+                for (var, value) in [(CONFIG, config), (DATA, data), (CACHE, cache)] {
+                    // Absolute ones go into the sandbox.
+                    let value = value.map(|v| match v.starts_with('/') {
+                        true => format!("{}{v}", s.root().display()),
+                        false => v.to_string(),
+                    });
+                    s.vars.extend(value.map(|v| (var, v)));
+                }
+                let output = s
+                    .command(env!("CARGO_BIN_EXE_wallpaper-rotator-cli"))
+                    .arg("paths")
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8(output.stdout).unwrap();
+                let named: BTreeMap<&str, PathBuf> = text
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .map(|(name, path)| (name, PathBuf::from(path.trim_start())))
+                    .collect();
+                assert_eq!(named.len(), 5, "{text}");
+                for (name, path) in &named {
+                    match *name {
+                        "images" => s.put(&path.join("a.jpg"), CACHED),
+                        "favorites" => s.put(&path.join("a.jpg"), KEEP),
+                        _ => s.put(path, SETTINGS),
+                    }
+                }
+                s.uninstalls_only(&[], &[CACHED]);
+                s.uninstalls_only(&["--purge"], &[SETTINGS]);
+            }
+        }
+    }
+}
