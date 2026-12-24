@@ -81,6 +81,7 @@ impl Service {
             self.used(photo);
         }
         self.state.current = Some(next);
+        self.state.placed_for = displays;
         self.state.last_rotated = now();
         self.state.keep_cache = false;
         self.save_state();
@@ -161,6 +162,7 @@ impl Service {
         (self.hooks.apply)(&set.layout())?;
         self.used(&set.photos[index]);
         self.state.current = Some(set);
+        self.state.placed_for = displays;
         self.save_state();
         self.cleanup();
         Ok(())

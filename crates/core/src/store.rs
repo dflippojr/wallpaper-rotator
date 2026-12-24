@@ -117,6 +117,22 @@ pub fn covering(displays: &[Display]) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
+/// Whether two lists name the same displays in the same places, in any order.
+/// Scales may differ by what saving them as text rounds off.
+pub fn same_displays(a: &[Display], b: &[Display]) -> bool {
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    let same = |a: &Display, b: &Display| {
+        a.id == b.id
+            && (a.x, a.y, a.width, a.height) == (b.x, b.y, b.width, b.height)
+            && near(a.scale, b.scale)
+            && match (a.layout_scale, b.layout_scale) {
+                (Some(a), Some(b)) => near(a, b),
+                (a, b) => a == b,
+            }
+    };
+    a.len() == b.len() && a.iter().all(|a| b.iter().any(|b| same(a, b)))
+}
+
 /// Hidden photos the state remembers; the oldest go first. A limit, so the
 /// saved state can't grow for ever.
 pub const HIDDEN_LIMIT: usize = 2000;
@@ -138,6 +154,9 @@ pub struct State {
     /// Downloaded ahead of time so "Next" is instant.
     #[serde(deserialize_with = "set_or_photo")]
     pub next: Option<Set>,
+    /// The displays `current` was last placed for, once the system accepted
+    /// it. Empty if that isn't known. Compare with [`same_displays`].
+    pub placed_for: Vec<Display>,
     pub last_rotated: u64,
     /// Topic slug to Unsplash topic ID.
     pub topic_ids: BTreeMap<String, String>,
@@ -532,6 +551,32 @@ mod tests {
         );
         assert!(!shared.fits(&live, true));
         assert_eq!(covering(&[display("0", 0)]), None);
+    }
+
+    #[test]
+    fn the_same_displays_are_recognized_in_any_order() {
+        let (one, two) = (display("1", 2000), display("2", 3000));
+        let both = [one.clone(), two.clone()];
+        assert!(same_displays(&both, &[two.clone(), one.clone()]));
+        assert!(!same_displays(&both, &both[..1]) && !same_displays(&[], &both));
+        let changes: [fn(&mut Display); 5] = [
+            |d| d.id = "3".into(),
+            |d| d.x = 1,
+            |d| d.height = 999,
+            |d| d.scale = 1.25,
+            |d| d.layout_scale = Some(1.0),
+        ];
+        for change in changes {
+            let mut other = both.clone();
+            change(&mut other[1]);
+            assert!(!same_displays(&both, &other), "{other:?}");
+        }
+        // Only the rounding of saved numbers is forgiven.
+        let near = Display {
+            scale: 1.0 + f64::EPSILON,
+            ..one
+        };
+        assert!(same_displays(&[near, two], &both));
     }
 
     #[test]

@@ -104,6 +104,8 @@ pub struct Service {
     error: Option<String>,
     notice: Option<String>,
     last_failed_fetch: u64,
+    /// The error on show, if it says that placing the photos again failed.
+    placing_error: Option<String>,
     /// The displays for which the cache cap had to drop a prefetched set.
     /// Prefetching waits until the cap, the sources or the displays
     /// change; without this, every tick would download a set only to
@@ -160,6 +162,7 @@ impl Service {
             error: None,
             notice: None,
             last_failed_fetch: 0,
+            placing_error: None,
             prefetch_over_cap: None,
             resting: HashMap::new(),
             all_hidden: HashSet::new(),
@@ -365,15 +368,25 @@ impl Service {
         }
     }
 
-    /// Asks the platform for the displays, keeping the last known list if
-    /// it can't say. Logs each new list with every display's size and scale.
-    fn live_displays(&mut self) -> Vec<Display> {
+    /// Asks the platform for the displays. Keeps the last known list and
+    /// returns false if it can't say. Logs each new list with every display's
+    /// size and scale.
+    fn read_displays(&mut self) -> bool {
         let live = (self.hooks.displays)();
-        if !live.is_empty() && live != self.displays {
+        if live.is_empty() {
+            return false;
+        }
+        if live != self.displays {
             let list: Vec<String> = live.iter().map(Display::describe).collect();
             self.log(&format!("displays: {}", list.join("; ")));
             self.displays = live;
         }
+        true
+    }
+
+    /// The displays now, or the last known ones if the platform can't say.
+    fn live_displays(&mut self) -> Vec<Display> {
+        self.read_displays();
         self.displays.clone()
     }
 
@@ -382,35 +395,51 @@ impl Service {
         self.config.per_display && displays.len() > 1
     }
 
-    /// When monitors come or go (or change resolution), re-places the
-    /// current photos so a new display isn't left with an old or deleted
-    /// one. Fresh photos sized for the new layout come with the next
-    /// rotation.
+    /// Places the current photos again when the displays aren't the ones they
+    /// were last placed for, so a new display isn't left with an old or
+    /// deleted photo: monitors came, went or changed, now or while the app
+    /// was closed. Tried on every tick until the system accepts it. Fresh
+    /// photos sized for the new layout come with the next rotation.
     fn check_displays(&mut self) {
-        let before = self.displays.clone();
-        let live = self.live_displays();
-        if before.is_empty() || live == before {
+        if !self.read_displays() {
             return;
         }
-        self.log(&format!("displays changed: {} connected", live.len()));
+        let live = self.displays.clone();
         let Some(current) = self.state.current.clone() else {
             return;
         };
-        let result = (|| -> Result<()> {
-            if current.spanned.is_some() {
-                let restitched = self.stitch(current, &live)?;
-                (self.hooks.apply)(&restitched.layout())?;
-                self.state.current = Some(restitched);
-                self.save_state();
-                self.cleanup();
-            } else {
-                (self.hooks.apply)(&current.layout())?;
-            }
-            Ok(())
-        })();
-        if let Err(e) = result {
-            self.fail(e);
+        // A photo that is gone can't be placed; it is due to be replaced.
+        if store::same_displays(&self.state.placed_for, &live)
+            || !current.photos.iter().all(|w| w.file.exists())
+        {
+            return;
         }
+        self.log(&format!("displays changed: {} connected", live.len()));
+        let placed = (|| -> Result<Set> {
+            let set = match current.spanned {
+                Some(_) => self.stitch(current, &live)?,
+                None => current,
+            };
+            (self.hooks.apply)(&set.layout())?;
+            Ok(set)
+        })();
+        match placed {
+            Ok(set) => {
+                self.state.current = Some(set);
+                self.state.placed_for = live;
+                if self.placing_error.is_some() && self.placing_error == self.error {
+                    self.error = None;
+                }
+                self.placing_error = None;
+                self.save_state();
+            }
+            Err(e) => {
+                self.fail(e);
+                self.placing_error = self.error.clone();
+            }
+        }
+        // Either way one stitched image is no longer needed.
+        self.cleanup();
     }
 
     fn rotation_due(&self) -> bool {

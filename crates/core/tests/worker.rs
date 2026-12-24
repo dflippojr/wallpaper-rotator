@@ -1460,7 +1460,8 @@ fn a_valid_state_file_cleans_up_stale_images_at_startup() {
     let (files, applied) = w.start_up();
 
     assert_eq!(names(&files), ["cur.jpg"]);
-    assert!(applied.is_empty());
+    // The file doesn't say which displays it was placed for (#111).
+    assert_eq!(applied, [Layout::Same(files[0].clone())]);
 }
 
 /// A Retina panel (scale 2), an external monitor (scale 1) and a rotated
