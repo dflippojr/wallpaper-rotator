@@ -327,7 +327,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     ));
     let tmp = path.with_file_name(name);
     let written = NewFile::create(&tmp)
-        .and_then(|mut file| file.write_all(bytes))
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            // Or a power cut could leave the new name on an empty file.
+            file.sync_all()
+        })
         .with_context(|| format!("could not write {}", tmp.display()))
         .and_then(|()| {
             rename(&tmp, path).with_context(|| format!("could not replace {}", path.display()))
