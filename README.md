@@ -41,7 +41,7 @@ In Settings → More sources, paste Unsplash collection URLs or comma-separated 
 How the mix works:
 - Each photo comes from a randomly picked ticked source.
 - Each source's answer is a batch (up to 30 for Unsplash), kept in a queue, so most rotations need no search request. Unsplash's required download report still counts.
-- A source that fails rests for 10 minutes, or 20 after a rate limit, and the popover says what filled in, for example "Unsplash is rate-limited, so this one is from Pexels".
+- A source that fails rests for 10 minutes, or 20 after a rate limit, and the popover says what filled in, for example "Unsplash is rate-limited, so this one is from Pexels". Photos it already has in its queue are used first.
 - Photos you hid are skipped in every batch. The list holds the last 2,000, by source and photo ID; a photo and the copy "Save to Favorites" made of it count as one. A source that offers only hidden photos rests for 10 minutes like one that failed.
 - A photo that looks almost the same as one of the last 200 is passed over, even from another source, at another size or cropped to another screen. The app looks at up to three photos per rotation, while downloading ahead, and if all look familiar it uses the one whose look-alike was longest ago. Favorites are never passed over. Only a fingerprint of 19 bytes per photo is kept, no image.
 - If every ticked source is resting, your favorites fill in, even if they aren't ticked.

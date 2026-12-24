@@ -12,7 +12,7 @@ use super::{Service, FALLBACK_SIZE, RETRY_AFTER_SECS};
 use crate::source::{unsplash, Candidate, SourceId};
 use crate::store::{Set, Wallpaper};
 use crate::wallpaper::{Display, Layout};
-use crate::{now, store, wallpaper};
+use crate::{store, wallpaper};
 
 pub(super) fn wallpaper_from(c: Candidate, file: PathBuf, display: Option<Display>) -> Wallpaper {
     Wallpaper {
@@ -46,7 +46,7 @@ impl Service {
         match result {
             Ok(()) => self.error = None,
             Err(e) => {
-                self.last_failed_fetch = now();
+                self.last_failed_fetch = self.now();
                 self.fail(e);
             }
         }
@@ -81,7 +81,8 @@ impl Service {
             self.used(photo);
         }
         self.state.current = Some(next);
-        self.state.last_rotated = now();
+        self.state.placed_for = displays;
+        self.state.last_rotated = self.now();
         self.state.keep_cache = false;
         self.save_state();
         self.cleanup();
@@ -111,9 +112,13 @@ impl Service {
 
     /// Replaces only the photo at `index` (one display's), keeping the
     /// others and the schedule. Falls back to rotating everything when the
-    /// photos aren't per display or that display is gone.
+    /// photos aren't per display, shouldn't be any more, or that display is gone.
     fn rotate_one(&mut self, index: usize) -> Result<()> {
         let displays = self.live_displays();
+        // The photos on screen can be older than the setting.
+        if !self.each(&displays) {
+            return self.rotate();
+        }
         let target = self
             .state
             .current
@@ -161,6 +166,7 @@ impl Service {
         (self.hooks.apply)(&set.layout())?;
         self.used(&set.photos[index]);
         self.state.current = Some(set);
+        self.state.placed_for = displays;
         self.save_state();
         self.cleanup();
         Ok(())
@@ -216,7 +222,7 @@ impl Service {
     }
 
     pub(super) fn prefetch_if_needed(&mut self) {
-        if !self.can_fetch() || now() < self.last_failed_fetch + RETRY_AFTER_SECS {
+        if !self.can_fetch() || self.now() < self.last_failed_fetch + RETRY_AFTER_SECS {
             return;
         }
         let displays = self.live_displays();
@@ -231,7 +237,7 @@ impl Service {
         let each = self.each(&displays);
         if each {
             if let Err(e) = self.top_up_next(&displays) {
-                self.last_failed_fetch = now();
+                self.last_failed_fetch = self.now();
                 self.log(&format!("prefetch failed: {e:#}"));
                 return;
             }
@@ -254,7 +260,7 @@ impl Service {
                 self.cleanup();
             }
             Err(e) => {
-                self.last_failed_fetch = now();
+                self.last_failed_fetch = self.now();
                 self.log(&format!("prefetch failed: {e:#}"));
             }
         }
@@ -336,6 +342,8 @@ mod tests {
     // they would be unused and fail `clippy -D warnings`.
     #[cfg(target_os = "linux")]
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::now;
     #[cfg(target_os = "linux")]
     use crate::service::test_support::{photo, screen, service};
     #[cfg(target_os = "linux")]

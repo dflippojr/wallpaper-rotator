@@ -44,7 +44,7 @@ use crate::paths::Paths;
 use crate::source::{unsplash, SourceId};
 use crate::store::{HiddenPhoto, Set, State};
 use crate::wallpaper::{Display, Layout};
-use crate::{log, net, now, store};
+use crate::{log, net, store};
 
 const TICK: Duration = Duration::from_secs(60);
 /// Wait this long after every source failed before trying again on a tick.
@@ -82,6 +82,8 @@ pub enum Command {
 pub type ApplyFn = Box<dyn Fn(&Layout) -> Result<()> + Send>;
 pub type DisplaysFn = Box<dyn Fn() -> Vec<Display> + Send>;
 pub type NotifyFn = Box<dyn Fn(&Snapshot) + Send>;
+/// Seconds since the Unix epoch.
+pub type ClockFn = Box<dyn Fn() -> u64 + Send>;
 
 /// How the worker reaches the platform and the UI.
 pub struct Hooks {
@@ -92,25 +94,45 @@ pub struct Hooks {
     /// Called whenever the snapshot changes.
     pub notify: NotifyFn,
 }
+/// A source is left alone for `secs` from `since`.
+#[derive(Debug, Clone, Copy)]
+struct Rest {
+    since: u64,
+    secs: u64,
+}
+
+impl Rest {
+    /// Seconds left at `now`; 0 once it is over.
+    fn left(self, now: u64) -> u64 {
+        self.since.saturating_add(self.secs).saturating_sub(now)
+    }
+}
+
 pub struct Service {
     paths: Paths,
     config: Config,
     state: State,
     hooks: Hooks,
     http: Http,
+    clock: ClockFn,
     /// Displays as of the last check, to notice monitors coming and going.
     displays: Vec<Display>,
     busy: bool,
     error: Option<String>,
     notice: Option<String>,
     last_failed_fetch: u64,
+    /// The error on show, if it says that placing the photos again failed.
+    placing_error: Option<String>,
     /// The displays for which the cache cap had to drop a prefetched set.
     /// Prefetching waits until the cap, the sources or the displays
     /// change; without this, every tick would download a set only to
     /// delete it again.
     prefetch_over_cap: Option<Vec<Display>>,
-    /// Sources resting after an error, until this time.
-    resting: HashMap<SourceId, u64>,
+    /// Sources resting after an error.
+    resting: HashMap<SourceId, Rest>,
+    /// Sources that couldn't give a new batch while they still had photos
+    /// queued. Those are used, but no batch is asked for until this is over.
+    no_batches: HashMap<SourceId, Rest>,
     /// The resting sources that had offered only hidden photos. They needn't
     /// rest once a photo leaves the hidden list.
     all_hidden: HashSet<SourceId>,
@@ -136,6 +158,16 @@ impl Service {
         Self::build(paths, hooks, http, false)
     }
 
+    /// Decides what is due by `clock` instead of the system's (tests move it).
+    pub fn with_clock(mut self, clock: ClockFn) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
     fn build(paths: Paths, hooks: Hooks, http: Http, env_keys: bool) -> Result<Self> {
         // A broken file is logged and left for the user to fix: Save and Pause
         // keep failing on it, so nothing writes these defaults over it.
@@ -155,13 +187,16 @@ impl Service {
             state,
             hooks,
             http,
+            clock: Box::new(crate::now),
             displays: Vec::new(),
             busy: false,
             error: None,
             notice: None,
             last_failed_fetch: 0,
+            placing_error: None,
             prefetch_over_cap: None,
             resting: HashMap::new(),
+            no_batches: HashMap::new(),
             all_hidden: HashSet::new(),
             last_hidden: None,
             rng: seed | 1,
@@ -215,7 +250,28 @@ impl Service {
         }
     }
 
+    /// Every wait is counted from a time on the computer's clock. One from the
+    /// future means that clock has been put back (#117), so the wait starts
+    /// again now: it is never longer than usual, and never skipped.
+    fn restart_waits_from_the_future(&mut self) {
+        let now = self.now();
+        self.last_failed_fetch = self.last_failed_fetch.min(now);
+        let rests = self
+            .resting
+            .values_mut()
+            .chain(self.no_batches.values_mut());
+        for rest in rests {
+            rest.since = rest.since.min(now);
+        }
+        if self.state.last_rotated > now {
+            self.log("the last rotation is in the future, so the clock was changed");
+            self.state.last_rotated = now;
+            self.save_state();
+        }
+    }
+
     pub fn handle(&mut self, command: Command) {
+        self.restart_waits_from_the_future();
         match command {
             Command::Next(only) => {
                 self.notice = None;
@@ -344,6 +400,7 @@ impl Service {
                     self.state.pexels_pages = None;
                     self.last_failed_fetch = 0;
                     self.resting.clear();
+                    self.no_batches.clear();
                     self.all_hidden.clear();
                     self.prefetch_over_cap = None;
                 }
@@ -353,6 +410,7 @@ impl Service {
                 if config.keys(self.env_keys) != self.keys() {
                     self.last_failed_fetch = 0;
                     self.resting.clear();
+                    self.no_batches.clear();
                     self.all_hidden.clear();
                 }
                 self.config = config;
@@ -365,15 +423,25 @@ impl Service {
         }
     }
 
-    /// Asks the platform for the displays, keeping the last known list if
-    /// it can't say. Logs each new list with every display's size and scale.
-    fn live_displays(&mut self) -> Vec<Display> {
+    /// Asks the platform for the displays. Keeps the last known list and
+    /// returns false if it can't say. Logs each new list with every display's
+    /// size and scale.
+    fn read_displays(&mut self) -> bool {
         let live = (self.hooks.displays)();
-        if !live.is_empty() && live != self.displays {
+        if live.is_empty() {
+            return false;
+        }
+        if live != self.displays {
             let list: Vec<String> = live.iter().map(Display::describe).collect();
             self.log(&format!("displays: {}", list.join("; ")));
             self.displays = live;
         }
+        true
+    }
+
+    /// The displays now, or the last known ones if the platform can't say.
+    fn live_displays(&mut self) -> Vec<Display> {
+        self.read_displays();
         self.displays.clone()
     }
 
@@ -382,35 +450,51 @@ impl Service {
         self.config.per_display && displays.len() > 1
     }
 
-    /// When monitors come or go (or change resolution), re-places the
-    /// current photos so a new display isn't left with an old or deleted
-    /// one. Fresh photos sized for the new layout come with the next
-    /// rotation.
+    /// Places the current photos again when the displays aren't the ones they
+    /// were last placed for, so a new display isn't left with an old or
+    /// deleted photo: monitors came, went or changed, now or while the app
+    /// was closed. Tried on every tick until the system accepts it. Fresh
+    /// photos sized for the new layout come with the next rotation.
     fn check_displays(&mut self) {
-        let before = self.displays.clone();
-        let live = self.live_displays();
-        if before.is_empty() || live == before {
+        if !self.read_displays() {
             return;
         }
-        self.log(&format!("displays changed: {} connected", live.len()));
+        let live = self.displays.clone();
         let Some(current) = self.state.current.clone() else {
             return;
         };
-        let result = (|| -> Result<()> {
-            if current.spanned.is_some() {
-                let restitched = self.stitch(current, &live)?;
-                (self.hooks.apply)(&restitched.layout())?;
-                self.state.current = Some(restitched);
-                self.save_state();
-                self.cleanup();
-            } else {
-                (self.hooks.apply)(&current.layout())?;
-            }
-            Ok(())
-        })();
-        if let Err(e) = result {
-            self.fail(e);
+        // A photo that is gone can't be placed; it is due to be replaced.
+        if store::same_displays(&self.state.placed_for, &live)
+            || !current.photos.iter().all(|w| w.file.exists())
+        {
+            return;
         }
+        self.log(&format!("displays changed: {} connected", live.len()));
+        let placed = (|| -> Result<Set> {
+            let set = match current.spanned {
+                Some(_) => self.stitch(current, &live)?,
+                None => current,
+            };
+            (self.hooks.apply)(&set.layout())?;
+            Ok(set)
+        })();
+        match placed {
+            Ok(set) => {
+                self.state.current = Some(set);
+                self.state.placed_for = live;
+                if self.placing_error.is_some() && self.placing_error == self.error {
+                    self.error = None;
+                }
+                self.placing_error = None;
+                self.save_state();
+            }
+            Err(e) => {
+                self.fail(e);
+                self.placing_error = self.error.clone();
+            }
+        }
+        // Either way one stitched image is no longer needed.
+        self.cleanup();
     }
 
     fn rotation_due(&self) -> bool {
@@ -421,12 +505,12 @@ impl Service {
         if current_missing {
             // No wallpaper yet (or the OS purged the cache): get one, unless
             // the last attempt just failed.
-            return now() >= self.last_failed_fetch + RETRY_AFTER_SECS;
+            return self.now() >= self.last_failed_fetch + RETRY_AFTER_SECS;
         }
         !self.config.paused
             && self.config.interval_minutes > 0
-            && now() >= self.state.last_rotated.saturating_add(self.interval_secs())
-            && now() >= self.last_failed_fetch + RETRY_AFTER_SECS
+            && self.now() >= self.state.last_rotated.saturating_add(self.interval_secs())
+            && self.now() >= self.last_failed_fetch + RETRY_AFTER_SECS
     }
 
     /// The rotation interval in seconds; a huge hand-edited value saturates.
@@ -471,7 +555,7 @@ impl Service {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::now;
     use crate::service::rotation::largest;
     use crate::service::test_support::{cached, screen, service};
     use std::fs;
