@@ -1,7 +1,8 @@
 //! Copying photos to the favorites folder, and where that folder is.
 
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -42,6 +43,35 @@ pub(super) fn saved_name(source: SourceId, author: &str, id: &str) -> String {
     format!("{stem}.jpg")
 }
 
+/// Copies `src` to `dest` in one rename, so a copy that fails part-way (the
+/// disk is full, a network folder goes away) leaves nothing behind. The
+/// temporary name isn't an image's, so the favorites source never offers it,
+/// and is short, because `dest`'s may already be as long as the disk allows.
+fn copy_whole(src: &Path, dest: &Path) -> io::Result<()> {
+    let part = dest.with_file_name(format!(".wallpaper-rotator-{}.part", std::process::id()));
+    let mut photo = File::open(src)?;
+    let copied = (|| {
+        let mut out = File::create(&part)?;
+        io::copy(&mut photo, &mut out)?;
+        out.sync_all()?;
+        drop(out);
+        fs::rename(&part, dest)
+    })();
+    if copied.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    copied
+}
+
+/// Whether `saved` holds only the first part of the photo at `cached`: what a
+/// failed save left behind before saves were a rename (#113).
+fn is_cut_off(saved: &Path, cached: &Path) -> bool {
+    let (Ok(saved), Ok(photo)) = (fs::read(saved), fs::read(cached)) else {
+        return false;
+    };
+    saved.len() < photo.len() && photo.starts_with(&saved)
+}
+
 impl Service {
     pub(super) fn favorites_dir(&self) -> PathBuf {
         favorites_dir_in(&self.config, &self.paths)
@@ -71,8 +101,8 @@ impl Service {
         let mut saved = Vec::new();
         for photo in photos {
             let dest = dir.join(saved_name(photo.source, &photo.author, &photo.id));
-            if !dest.exists() {
-                fs::copy(&photo.file, &dest).context("could not copy the wallpaper")?;
+            if !dest.exists() || is_cut_off(&dest, &photo.file) {
+                copy_whole(&photo.file, &dest).context("could not copy the wallpaper")?;
             }
             if !saved.contains(&dest) {
                 saved.push(dest);
@@ -88,7 +118,7 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::test_support::service;
+    use crate::service::test_support::{cached, service};
 
     /// Saves `favorites_dir` (or none) as the only change to the defaults.
     fn save_favorites_dir(paths: &Paths, dir: Option<PathBuf>) {
@@ -170,5 +200,46 @@ mod tests {
             message.starts_with(&format!("could not create {}", blocked.display())),
             "{message}"
         );
+    }
+
+    /// Files that versions before #113 left cut off are completed; any other
+    /// file with that name is the user's and stays.
+    #[test]
+    fn saving_again_completes_a_cut_off_file_and_changes_no_other() {
+        let root = tempfile::tempdir().unwrap();
+        let mut svc = service(root.path());
+        let set = cached(&svc, "abc123DEF45");
+        let photo = b"the whole photo";
+        fs::write(&set.photos[0].file, photo).unwrap();
+        svc.state.current = Some(set);
+        let saved = svc.favorites_dir().join("Ann _ Lee - abc123DEF45.jpg");
+        fs::create_dir_all(svc.favorites_dir()).unwrap();
+
+        for (there, after) in [
+            (&b""[..], &photo[..]),
+            (b"the whole", photo),
+            (photo, photo),
+            (b"edited", b"edited"),
+            (b"the whole photo, longer", b"the whole photo, longer"),
+        ] {
+            fs::write(&saved, there).unwrap();
+            assert!(svc.favorite(Some(0)).unwrap().starts_with("Saved to"));
+            assert_eq!(fs::read(&saved).unwrap(), after);
+            assert_eq!(fs::read_dir(svc.favorites_dir()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_save_that_cannot_be_put_in_place_leaves_no_temporary_file() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("photo.jpg");
+        fs::write(&src, b"jpeg").unwrap();
+        let dir = root.path().join("favorites");
+        // A folder with the photo's name: the rename fails.
+        fs::create_dir_all(dir.join("a.jpg").join("sub")).unwrap();
+        assert!(copy_whole(&src, &dir.join("a.jpg")).is_err());
+        // A cached photo that is gone.
+        assert!(copy_whole(&root.path().join("gone.jpg"), &dir.join("b.jpg")).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 }

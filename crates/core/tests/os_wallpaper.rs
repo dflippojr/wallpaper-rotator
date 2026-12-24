@@ -116,6 +116,8 @@ impl Run {
             let passed = samples.iter().all(|(_, s)| s.share >= MIN_SHARE);
             if passed || Instant::now() > deadline {
                 if let Some(out) = &self.out {
+                    // Diagnostics, not a user's photo.
+                    #[allow(clippy::disallowed_methods)]
                     let _ = fs::copy(&shot, out.join(format!("{name}.png")));
                 }
                 let report = format!("{}x{} screenshot, {report}", img.width(), img.height());
