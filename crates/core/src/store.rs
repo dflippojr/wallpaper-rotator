@@ -1,7 +1,10 @@
-use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -171,6 +174,11 @@ pub struct State {
     /// What the last photos looked like, to skip a new one that looks the
     /// same. Fingerprints only, no images.
     pub recent: Recent,
+    /// Files the desktop may still show instead of `current`, because it isn't
+    /// known whether `current` was placed: the app stopped while it did that.
+    /// Cleanup keeps them until a wallpaper is placed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub maybe_shown: Vec<PathBuf>,
     /// The saved state was lost (`state.json` couldn't be read or parsed),
     /// so nothing says which cached image the desktop shows. Cleanup deletes
     /// nothing until a newly fetched photo is on screen. Saved, so a restart
@@ -227,6 +235,87 @@ fn set_or_photo<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Set>, D::Error
     }))
 }
 
+/// A change the app is about to make on the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskOp<'a> {
+    Create,
+    /// Write this many bytes.
+    Write(usize),
+    /// Wait until the file is safe from a power cut.
+    Sync,
+    /// Rename to this path.
+    Rename(&'a Path),
+    Remove,
+}
+
+/// Decides what happens to a change to the file at this path: an error stops
+/// it. Otherwise it returns how many bytes to write at most; a `Sync` that
+/// gets 0 is left out.
+pub type DiskFn = Box<dyn FnMut(DiskOp, &Path) -> io::Result<usize>>;
+
+thread_local! {
+    static DISK: RefCell<Option<DiskFn>> = const { RefCell::new(None) };
+}
+
+/// Sends every change this thread makes to the cache, the state and the
+/// config through `disk` first. For tests that fill the disk or stop the app
+/// between two writes; the app never calls it.
+pub fn watch_disk(disk: Option<DiskFn>) {
+    DISK.with(|d| *d.borrow_mut() = disk);
+}
+
+fn ask(op: DiskOp, path: &Path) -> io::Result<usize> {
+    DISK.with(|d| match d.borrow_mut().as_mut() {
+        Some(disk) => disk(op, path),
+        None => Ok(usize::MAX),
+    })
+}
+
+/// A file being written. Images, the state and the config all go through it.
+#[derive(Debug)]
+pub(crate) struct NewFile {
+    file: File,
+    path: PathBuf,
+}
+
+impl NewFile {
+    pub(crate) fn create(path: &Path) -> io::Result<Self> {
+        ask(DiskOp::Create, path)?;
+        Ok(Self {
+            file: File::create(path)?,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub(crate) fn sync_all(&self) -> io::Result<()> {
+        match ask(DiskOp::Sync, &self.path)? {
+            0 => Ok(()),
+            _ => self.file.sync_all(),
+        }
+    }
+}
+
+impl Write for NewFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let most = ask(DiskOp::Write(bytes.len()), &self.path)?;
+        self.file.write(&bytes[..bytes.len().min(most)])
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    ask(DiskOp::Rename(to), from)?;
+    fs::rename(from, to)
+}
+
+pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
+    ask(DiskOp::Remove, path)?;
+    fs::remove_file(path)
+}
+
 /// Replaces `path` with `bytes` in one rename, so a reader sees the old file
 /// or the new one, never part of either. Each write gets its own temporary
 /// file next to `path` (#92): two writes at once can't mix, and the last
@@ -243,15 +332,44 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         WRITES.fetch_add(1, Ordering::Relaxed)
     ));
     let tmp = path.with_file_name(name);
-    let written = fs::write(&tmp, bytes)
+    let written = NewFile::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            // Or a power cut could leave the new name on an empty file.
+            file.sync_all()
+        })
         .with_context(|| format!("could not write {}", tmp.display()))
         .and_then(|()| {
-            fs::rename(&tmp, path).with_context(|| format!("could not replace {}", path.display()))
+            rename(&tmp, path).with_context(|| format!("could not replace {}", path.display()))
         });
     if written.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_file(&tmp);
     }
     written
+}
+
+/// Deletes the temporary files that crashes left in `dir`: those named
+/// `start`, digits and dots, `end`. One that changed in the last hour may
+/// still be written by another process, such as the command-line tool.
+pub fn remove_leftovers(dir: &Path, start: &str, end: &str) -> usize {
+    const OLD: Duration = Duration::from_secs(3600);
+    let is_leftover = |entry: &fs::DirEntry| {
+        let name = entry.file_name();
+        let numbers = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(start)?.strip_suffix(end));
+        let ours = numbers.is_some_and(|n| {
+            n.starts_with(|c: char| c.is_ascii_digit())
+                && n.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        });
+        let changed = || entry.metadata().and_then(|m| m.modified()).ok();
+        ours && changed().is_some_and(|at| at.elapsed().is_ok_and(|age| age > OLD))
+    };
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .filter(is_leftover)
+        .filter(|entry| remove_file(&entry.path()).is_ok())
+        .count()
 }
 
 /// Files this app writes into the images folder.
@@ -271,7 +389,8 @@ pub struct CleanupReport {
     pub dropped_next: bool,
 }
 
-/// Deletes every image except the current and prefetched sets, then drops
+/// Deletes every image except the current and prefetched sets (and
+/// [`State::maybe_shown`]), then drops
 /// the prefetched set too if the cache is still over `cap_bytes`. No file of
 /// the current set is ever deleted. Deletes nothing while the state says
 /// `keep_cache`.
@@ -285,6 +404,7 @@ pub fn cleanup(images_dir: &Path, state: &mut State, cap_bytes: u64) -> Result<C
         .flatten()
         .flat_map(Set::files)
         .map(Path::to_path_buf)
+        .chain(state.maybe_shown.iter().cloned())
         .collect();
 
     let entries = match fs::read_dir(images_dir) {
@@ -300,7 +420,7 @@ pub fn cleanup(images_dir: &Path, state: &mut State, cap_bytes: u64) -> Result<C
             continue;
         }
         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        if fs::remove_file(&path).is_ok() {
+        if remove_file(&path).is_ok() {
             report.removed_files += 1;
             report.removed_bytes += size;
         }
@@ -309,20 +429,21 @@ pub fn cleanup(images_dir: &Path, state: &mut State, cap_bytes: u64) -> Result<C
     // A small source repeats photos, so both sets can use one file: it counts
     // once, and it stays as long as the current set needs it.
     let size = |file: &Path| fs::metadata(file).map_or(0, |m| m.len());
-    let files_of = |set: &Option<Set>| -> HashSet<PathBuf> {
+    let files_of = |set: &Option<Set>| -> BTreeSet<PathBuf> {
         let files = set.iter().flat_map(Set::files);
         files.map(Path::to_path_buf).collect()
     };
-    let current = files_of(&state.current);
+    let mut current = files_of(&state.current);
+    current.extend(state.maybe_shown.iter().cloned());
     let mut only_next = files_of(&state.next);
     only_next.retain(|file| !current.contains(file));
-    let total = |files: &HashSet<PathBuf>| files.iter().map(|f| size(f)).sum::<u64>();
+    let total = |files: &BTreeSet<PathBuf>| files.iter().map(|f| size(f)).sum::<u64>();
     let freed = total(&only_next);
     if freed > 0 && total(&current) + freed > cap_bytes {
         state.next = None;
         for file in only_next {
             let size = size(&file);
-            if fs::remove_file(&file).is_ok() {
+            if remove_file(&file).is_ok() {
                 report.removed_files += 1;
                 report.removed_bytes += size;
             }
@@ -458,6 +579,26 @@ mod tests {
             assert!(state.current.as_ref().unwrap().on_disk());
             assert_eq!(state.next, state.current);
         }
+    }
+
+    /// Found by the rough months (#109): a rename can reach the disk before
+    /// what is in the file, and then a power cut leaves an empty one.
+    #[test]
+    fn a_file_is_safe_on_the_disk_before_it_replaces_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, ops) = std::sync::mpsc::channel();
+        watch_disk(Some(Box::new(move |op, _| {
+            let op = match op {
+                DiskOp::Sync => "sync",
+                DiskOp::Rename(_) => "rename",
+                _ => return Ok(usize::MAX),
+            };
+            tx.send(op).unwrap();
+            Ok(usize::MAX)
+        })));
+        write_atomic(&dir.path().join("state.json"), b"{}").unwrap();
+        watch_disk(None);
+        assert_eq!(ops.iter().collect::<Vec<_>>(), ["sync", "rename"]);
     }
 
     #[test]

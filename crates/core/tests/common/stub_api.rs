@@ -110,8 +110,30 @@ impl Request {
     }
 }
 
+/// An answer a test makes up itself.
+#[allow(dead_code)] // Not used by tests/probe.rs.
+pub enum Reply {
+    /// `https://` URLs in the body are rewritten to point at the stub.
+    Json(String),
+    Status(u16),
+    Image(Vec<u8>),
+    /// Only this many bytes of the body, and then the connection closes. The
+    /// `Content-Length` header is the whole body's, or left out.
+    Cut {
+        body: Vec<u8>,
+        sent: usize,
+        length: bool,
+    },
+    /// Closes the connection without a word.
+    HangUp,
+}
+
+/// Answers a request, or leaves it to the fixtures.
+pub type AnswerFn = Box<dyn FnMut(&Request) -> Option<Reply> + Send>;
+
 #[derive(Default)]
 struct Shared {
+    answer: Option<AnswerFn>,
     statuses: HashMap<Route, u16>,
     bodies: HashMap<Route, String>,
     requests: Vec<Request>,
@@ -200,6 +222,12 @@ impl StubApi {
         self.shared.lock().unwrap().pictures = Some(number);
     }
 
+    /// Lets `answer` reply to every request from now on.
+    #[allow(dead_code)] // Not used by tests/probe.rs.
+    pub fn answer(&self, answer: AnswerFn) {
+        self.shared.lock().unwrap().answer = Some(answer);
+    }
+
     /// Every request so far, oldest first.
     pub fn requests(&self) -> Vec<Request> {
         self.shared.lock().unwrap().requests.clone()
@@ -259,8 +287,13 @@ fn serve(stream: TcpStream, addr: &str, shared: &Mutex<Shared>) -> std::io::Resu
         headers,
         route,
     };
+    let mut stream = stream;
     let (status, body, padding, pictures) = {
         let mut shared = shared.lock().unwrap();
+        if let Some(reply) = shared.answer.as_mut().and_then(|answer| answer(&request)) {
+            drop(shared);
+            return send(&mut stream, reply, addr);
+        }
         shared.requests.push(request.clone());
         (
             shared.statuses.get(&route).copied().unwrap_or(200),
@@ -291,14 +324,40 @@ fn serve(stream: TcpStream, addr: &str, shared: &Mutex<Shared>) -> std::io::Resu
         image.resize(image.len() + padding, 0);
         ("image/jpeg", image)
     };
-    let mut stream = stream;
+    respond(&mut stream, status, content_type, Some(body.len()), &body)
+}
+
+fn send(stream: &mut TcpStream, reply: Reply, addr: &str) -> std::io::Result<()> {
+    let json = "application/json";
+    match reply {
+        Reply::Json(body) => {
+            let body = rewrite(&body, addr);
+            respond(stream, 200, json, Some(body.len()), body.as_bytes())
+        }
+        Reply::Status(status) => respond(stream, status, json, Some(2), b"{}"),
+        Reply::Image(body) => respond(stream, 200, "image/jpeg", Some(body.len()), &body),
+        Reply::Cut { body, sent, length } => {
+            let length = length.then_some(body.len());
+            respond(stream, 200, "image/jpeg", length, &body[..sent])
+        }
+        Reply::HangUp => Ok(()),
+    }
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    length: Option<usize>,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let length = length.map_or(String::new(), |n| format!("Content-Length: {n}\r\n"));
     write!(
         stream,
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\n{length}Connection: close\r\n\r\n",
         reason(status),
-        body.len()
     )?;
-    stream.write_all(&body)?;
+    stream.write_all(body)?;
     stream.flush()
 }
 
@@ -327,7 +386,10 @@ fn image_size(request: &Request) -> (u32, u32) {
 /// Picture number `number`: soft patches, laid out differently for each.
 pub fn picture(number: u32, width: u32, height: u32) -> RgbImage {
     let patches = RgbImage::from_fn(9, 7, |x, y| {
-        let mut n = (number * 1009 + y * 31 + x + 1).wrapping_mul(0x9e37_79b1);
+        let mut n = number
+            .wrapping_mul(1009)
+            .wrapping_add(y * 31 + x + 1)
+            .wrapping_mul(0x9e37_79b1);
         n = (n ^ (n >> 15)).wrapping_mul(0x85eb_ca77);
         let light = (n >> 24) as u8;
         Rgb([light, light, 100])
@@ -340,7 +402,7 @@ pub fn picture(number: u32, width: u32, height: u32) -> RgbImage {
     )
 }
 
-fn jpeg(img: &RgbImage) -> Vec<u8> {
+pub fn jpeg(img: &RgbImage) -> Vec<u8> {
     let mut out = Vec::new();
     JpegEncoder::new_with_quality(&mut out, 80)
         .encode_image(img)

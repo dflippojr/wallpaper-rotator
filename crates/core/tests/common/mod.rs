@@ -164,6 +164,11 @@ impl World {
         self.applied.lock().unwrap().clone()
     }
 
+    /// The same list, to look at while the worker is busy.
+    pub fn applied_so_far(&self) -> Arc<Mutex<Vec<Layout>>> {
+        self.applied.clone()
+    }
+
     /// Files in the image cache, sorted.
     pub fn cached_files(&self) -> Vec<PathBuf> {
         let mut files: Vec<PathBuf> = fs::read_dir(&self.paths.images_dir)

@@ -8,11 +8,11 @@
 //! NASA's APOD API is left out: in October 2026 it returned a NASA logo
 //! instead of the picture for every day.
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, Result};
 use serde::Deserialize;
 
 use super::{Candidate, Image, SourceId, BING, WIKIMEDIA};
-use crate::net::{parse, Call, Http};
+use crate::net::{is_rate_limited, parse, Call, Http};
 use crate::probe::{Fixture, Keep, Probe, ProbeArgs};
 
 /// Days of Wikimedia history to offer (one request each).
@@ -23,20 +23,23 @@ pub fn batch(http: &Http, today: u64) -> Result<Vec<Candidate>> {
     let mut errors = Vec::new();
     match bing(http) {
         Ok(mut photos) => out.append(&mut photos),
-        Err(e) => errors.push(format!("{e:#}")),
+        Err(e) => errors.push(e),
     }
     for call in wikimedia_calls(http, today) {
         match http.send(&call).and_then(|body| parse_wikimedia(&body)) {
             Ok(Some(photo)) => out.push(photo),
             Ok(None) => {}
-            Err(e) => errors.push(format!("{e:#}")),
+            Err(e) => errors.push(e),
         }
     }
     if out.is_empty() {
-        bail!(
-            "no picture of the day was available ({})",
-            errors.join("; ")
-        );
+        let why: Vec<String> = errors.iter().map(|e| format!("{e:#}")).collect();
+        let message = format!("no picture of the day was available ({})", why.join("; "));
+        // The worker rests a source longer when that is what went wrong.
+        return Err(match errors.into_iter().find(is_rate_limited) {
+            Some(limited) => limited.context(message),
+            None => anyhow!(message),
+        });
     }
     Ok(out)
 }
