@@ -1947,6 +1947,9 @@ fn starting_limits_an_existing_config_to_the_current_user() {
         (valid, 0o644, 0o600),
         (valid, 0o640, 0o600),
         (valid, 0o604, 0o600),
+        // Nobody else can read these, but others can write to them.
+        (valid, 0o620, 0o600),
+        (valid, 0o602, 0o600),
         (BROKEN_CONFIGS[0].1, 0o644, 0o600),
         // These are for the current user already, so they stay as they are.
         (valid, 0o600, 0o600),

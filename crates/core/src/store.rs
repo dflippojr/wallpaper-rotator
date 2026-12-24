@@ -379,7 +379,7 @@ pub(crate) fn limit_to_current_user(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if !named.is_file() || named.mode() & 0o044 == 0 {
+    if !named.is_file() || named.mode() & 0o077 == 0 {
         return Ok(());
     }
     let file = File::open(path)?;
