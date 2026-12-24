@@ -153,16 +153,63 @@ try {
         # file for a moment after the app exits, so retry for a few seconds.
         function Remove-Folder([string[]]$Paths) {
             foreach ($path in $Paths) {
-                if (Test-Path $path) {
+                if (Test-Path -LiteralPath $path) {
                     Step "remove $path" {
                         for ($try = 1; ; $try++) {
-                            try { Remove-Item -Recurse -Force $path; break }
+                            try { Remove-Item -Recurse -Force -LiteralPath $path; break }
                             catch { if ($try -ge 20) { throw }; Start-Sleep -Milliseconds 500 }
                         }
                     } | Out-Null
                     $removed.Add($path)
                 }
             }
+        }
+        # The favorites folder a config file sets, or nothing if it sets none.
+        # The app writes a path in single quotes, or in three of them if it has
+        # an apostrophe. Anything but one full path in plain quotes is an
+        # error, since then nobody can say which folder to keep. So is a path
+        # through a link or with a short name (RUNNER~1): it wouldn't look like
+        # part of the app's folder when it is.
+        function Get-SetFavorites([string]$File) {
+            if (-not (Test-Path -LiteralPath $File)) { return }
+            # ReadAllLines reads UTF-8; Get-Content in 5.1 doesn't.
+            $lines = @([IO.File]::ReadAllLines($File) -match '^\s*["'']?favorites_dir')
+            if ($lines.Count -eq 0) { return }
+            if ($lines.Count -eq 1 -and
+                $lines[0] -match '^[^=]*=\s*(?:"([^"\\]*)"|''([^'']*)''|\x27{3}(.*?)\x27{3})\s*(?:#.*)?$') {
+                $set = "$($Matches[1])$($Matches[2])$($Matches[3])"
+                # C:\... or \\server\..., not \... or C:..., which are relative.
+                if ($set -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/?.])') {
+                    try {
+                        $set = [IO.Path]::GetFullPath($set)
+                        if (-not (Test-Indirect $set) -and -not (Test-Indirect $env:APPDATA) -and
+                            -not (Test-Indirect $env:LOCALAPPDATA)) { return $set }
+                    } catch { Note $_.Exception.Message }
+                }
+            }
+            throw "can't tell from $File where your favorites are, so the app's cache and settings folders were left alone; delete them yourself"
+        }
+        # Whether a path goes through a link or has a short name in it.
+        function Test-Indirect([string]$Path) {
+            if ($Path -match '~\d') { return $true }
+            for ($at = $Path; $at; $at = [IO.Path]::GetDirectoryName($at)) {
+                if ((Test-Path -LiteralPath $at) -and (Get-Item -LiteralPath $at -Force).LinkType) { return $true }
+            }
+            return $false
+        }
+        # Deletes one of the app's folders, except for what $keep names in it.
+        function Remove-Own([string]$Path) {
+            if (-not (Test-Path -LiteralPath $Path)) { return }
+            $own = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+            $inside = $false
+            foreach ($folder in $keep) {
+                if (-not (Test-Path -LiteralPath $folder)) { continue }
+                $kept = [IO.Path]::GetFullPath($folder).TrimEnd('\', '/')
+                if ($kept -eq $own) { return }
+                if ($kept.StartsWith($own + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { $inside = $true }
+            }
+            if (-not $inside) { Remove-Folder $Path; return }
+            foreach ($child in @(Get-ChildItem -LiteralPath $Path -Force)) { Remove-Own $child.FullName }
         }
         Step-Progress 10 "Stopping $AppName"
         Step 'stop the running app and its WebView2 helpers' {
@@ -198,12 +245,22 @@ try {
         }
 
         Step-Progress 75 'Removing its cache'
-        Remove-Folder @(
-            (Join-Path $env:LOCALAPPDATA 'dflippojr\Wallpaper Rotator'),
-            (Join-Path $env:LOCALAPPDATA 'dev.dflippojr.wallpaper-rotator'))
+        # The favorites can be in one of the app's folders: the config may say
+        # so, and without a Pictures folder the app keeps them with its data.
+        $settings = Join-Path $env:APPDATA 'dflippojr\Wallpaper Rotator'
+        $favorites = 'Pictures\Wallpaper Favorites'
+        $keep = @(Join-Path $settings 'data\Wallpaper Favorites')
+        if (Test-Path -LiteralPath $keep[0]) { $favorites = $keep[0] }
+        $set = Get-SetFavorites (Join-Path $settings 'config\config.toml')
+        if ($set) {
+            $favorites = $set
+            $keep += $set
+        }
+        Remove-Own (Join-Path $env:LOCALAPPDATA 'dflippojr\Wallpaper Rotator')
+        Remove-Own (Join-Path $env:LOCALAPPDATA 'dev.dflippojr.wallpaper-rotator')
         if ($Purge) {
             Step-Progress 90 'Removing settings'
-            Remove-Folder @(Join-Path $env:APPDATA 'dflippojr\Wallpaper Rotator')
+            Remove-Own $settings
         }
         # The vendor folders, once empty.
         foreach ($parent in @((Join-Path $env:APPDATA 'dflippojr'), (Join-Path $env:LOCALAPPDATA 'dflippojr'))) {
@@ -221,7 +278,7 @@ try {
             Show "$Tick $AppName is uninstalled." 'Green'
             if (-not $Purge) { Show '  Your settings stay, in case you reinstall. To remove them too, add -Purge.' }
         }
-        Show '  Your favorites folder is untouched: Pictures\Wallpaper Favorites'
+        Show "  Your favorites folder is untouched: $favorites"
         return
     }
 
