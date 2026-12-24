@@ -537,6 +537,35 @@ mod tests {
         assert_eq!(svc.state.recent.last_like(&look), Some(0), "remembered");
     }
 
+    /// #121: what a failed batch leaves to pick from is the queue without the
+    /// hidden photos and the ones in use.
+    #[test]
+    fn a_failed_batch_never_brings_back_a_hidden_photo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut svc = service(dir.path());
+        // Nothing answers there, and the photos are files.
+        svc.http = net::Http::with_bases([("Pexels", "http://127.0.0.1:1".into())].into());
+        svc.config.sources = vec![SourceId::Pexels];
+        svc.config.pexels_key = "unused-test-key".into();
+        let path = png(dir.path(), "image.png", 400, 300);
+        let queue = ["hidden", "current", "free"].map(|id| {
+            let image = Image::File { path: path.clone() };
+            crate::source::tests::candidate(SourceId::Pexels, id, image)
+        });
+        svc.state.queue.insert(SourceId::Pexels, queue.to_vec());
+        svc.state.current = Some(Set::single(photo(&svc, "current", None)));
+        svc.state.hidden = vec![crate::store::HiddenPhoto {
+            source: SourceId::Pexels,
+            id: "hidden".into(),
+        }];
+        let screens = [screen("1", 1000, 700)];
+
+        let (set, notes) = svc.fetch(&screens, false).unwrap();
+        assert_eq!(set.photos[0].id, "free");
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(svc.fetch(&screens, false).is_err(), "nothing else to use");
+    }
+
     #[test]
     fn coverage_prefers_photos_that_fill_the_display() {
         let monitor = (3840, 2160);

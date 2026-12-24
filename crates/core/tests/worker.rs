@@ -183,6 +183,77 @@ fn rate_limited_source_rests_and_favorites_fill_in() {
     }
 }
 
+/// Pexels with `count` photos that each cover two thirds of the screen, as a
+/// 4000 pixel wide photo does on a 6016x3384 one: every pick asks for a new
+/// batch first. One is on screen, one is prefetched, the others are queued.
+fn photos_smaller_than_the_screen(count: usize) -> World {
+    let mut w = World::new(config(&[SourceId::Pexels]), vec![screen("1", 600, 338)]);
+    let photos: Vec<_> = (1..=count)
+        .map(|id| {
+            let image = format!("{}/images.pexels.com/photos/{id}/p.jpeg", w.api.url());
+            serde_json::json!({
+                "id": id, "width": 400, "height": 225, "url": "", "photographer": "Ann",
+                "photographer_url": "", "avg_color": null, "alt": null,
+                "src": {"original": image, "medium": image},
+            })
+        })
+        .collect();
+    let page = serde_json::json!({"total_results": count, "photos": photos});
+    w.api.reply(Route::PexelsCurated, &page.to_string());
+    assert_eq!(w.run(Command::Next(None)).error, None);
+    w
+}
+
+/// #121: a new batch would only have been nicer to have.
+#[test]
+fn queued_photos_are_used_while_new_batches_are_refused() {
+    for status in [429, 500] {
+        let mut w = photos_smaller_than_the_screen(7);
+        // Nothing is ready, so Next has to pick from the queue itself.
+        fs::remove_file(&w.state().next.unwrap().photos[0].file).unwrap();
+        w.api.status(Route::PexelsCurated, status);
+        let batches = w.api.to(Route::PexelsCurated).len();
+        let mut seen = vec![w.state().current.unwrap().photos[0].id.clone()];
+        for _ in 0..5 {
+            let snap = w.run(Command::Next(None));
+            assert_eq!((snap.error, snap.notice), (None, None), "HTTP {status}");
+            seen.push(snap.current[0].id.clone());
+        }
+        assert_eq!(seen[1..].iter().collect::<HashSet<_>>().len(), 5);
+        assert_eq!(
+            w.api.to(Route::PexelsCurated).len(),
+            batches + 1,
+            "asked once, then left alone until its rest is over"
+        );
+    }
+}
+
+/// Once the queue is used up, the source rests as one that failed always has:
+/// no more requests, and the others fill in.
+#[test]
+fn a_source_without_batches_rests_when_its_queue_is_used_up() {
+    let mut w = photos_smaller_than_the_screen(3);
+    w.api.status(Route::PexelsCurated, 429);
+    let batches = w.api.to(Route::PexelsCurated).len();
+    let mut shown = 0;
+    let error = loop {
+        match w.run(Command::Next(None)).error {
+            None => shown += 1,
+            Some(error) => break error,
+        }
+        assert!(shown < 10, "three photos can't last this long");
+    };
+    assert!(shown >= 2, "{shown} shown from the queue");
+    assert!(error.contains("trying again in 20 min"), "{error}");
+    assert_eq!(w.api.to(Route::PexelsCurated).len(), batches + 1);
+
+    w.add_favorites(&["Ann - a1.png"]);
+    let snap = w.run(Command::Next(None));
+    assert_eq!(snap.error, None);
+    assert_eq!(snap.current[0].source, "Favorites");
+    assert_eq!(w.api.to(Route::PexelsCurated).len(), batches + 1);
+}
+
 #[test]
 fn topics_are_resolved_once_and_skipped_for_collections() {
     let mut w = World::new(config(&[SourceId::Unsplash]), vec![screen("1", 160, 90)]);
