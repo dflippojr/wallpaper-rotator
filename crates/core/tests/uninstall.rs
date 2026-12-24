@@ -304,12 +304,17 @@ fn favorites_inside_an_app_folder_stay() {
         ("conf/wallpaperrotator/mine", true),
         ("cache/wallpaperrotator/images/mine", true),
         ("cache/wallpaperrotator", true),
+        ("data/wallpaperrotator/Dan's photos", true),
+        // `link` leads to `data`.
+        ("link/wallpaperrotator/mine", true),
         ("elsewhere", true),
     ] {
         let mut s = Sandbox::new();
         let config = s.point(CONFIG, "conf").join("wallpaperrotator");
         let data = s.point(DATA, "data").join("wallpaperrotator");
         let cache = s.point(CACHE, "cache").join("wallpaperrotator");
+        fs::create_dir_all(s.root().join("data")).unwrap();
+        symlink("data", s.root().join("link")).unwrap();
         let favorites = s.root().join(folder);
         // Both are settings; only the second has a favorites folder in it.
         let text = format!(
@@ -351,8 +356,13 @@ fn settings_stay_without_purge_when_the_folders_overlap() {
         ("two", "one", "two"),
         ("all/wallpaperrotator", "all/wallpaperrotator/images", "all"),
         ("all", "all/wallpaperrotator", "all/wallpaperrotator"),
+        // `link` leads to `all`.
+        ("all", "all", "link"),
+        ("link", "all", "all"),
     ] {
         let mut s = Sandbox::new();
+        fs::create_dir_all(s.root().join("all")).unwrap();
+        symlink("all", s.root().join("link")).unwrap();
         let config = s.point(CONFIG, config).join("wallpaperrotator");
         let data = s.point(DATA, data).join("wallpaperrotator");
         let cache = s.point(CACHE, cache).join("wallpaperrotator");
