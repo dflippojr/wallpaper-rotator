@@ -275,6 +275,82 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"paused = [");
     }
 
+    /// The permission bits of `path`.
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_saved_for_the_current_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/config.toml");
+        Config::load_or_create(&path).unwrap();
+        assert_eq!(format!("{:o}", mode(&path)), "600");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_next_save_updates_the_mode_of_an_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for before in [0o644, 0o666, 0o640] {
+            fs::write(&path, "query = \"mountains\"\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(before)).unwrap();
+            let config = Config::update(&path, |c| {
+                c.paused = true;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(config.query, "mountains");
+            assert_eq!(format!("{:o}", mode(&path)), "600", "was {before:o}");
+        }
+    }
+
+    /// A child process with a file size limit is killed by the system part-way
+    /// through a save. The temporary file it leaves has the same mode as the
+    /// finished one, and `config.toml` is as it was.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_save_leaves_a_file_for_the_current_user() {
+        let child = "ROTATOR_SAVE_TEST_CHILD";
+        if let Some(path) = std::env::var_os(child) {
+            let config = Config {
+                query: "m".repeat(100_000),
+                ..Config::default()
+            };
+            let saved = config.save(Path::new(&path));
+            panic!("the save was not interrupted: {saved:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Config::default().save(&path).unwrap();
+        let before = fs::read(&path).unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", "ulimit -c 0; ulimit -f 8; exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::tests::an_interrupted_save_leaves_a_file_for_the_current_user",
+            ])
+            .env(child, &path)
+            .output()
+            .unwrap();
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| *p != path)
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?} {output:?}");
+        assert!(fs::metadata(&left[0]).unwrap().len() > 0);
+        assert_eq!(format!("{:o}", mode(&left[0])), "600");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
     /// #92: the first-run write in `load_or_create` takes the same lock and
     /// looks again, so it can't put the defaults over a change saved while
     /// it was deciding the file was missing. Bounded rounds, no spinning.
