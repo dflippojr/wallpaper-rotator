@@ -349,10 +349,14 @@ pub fn fetch_image(
         match (&candidate.image, image_url(candidate, width, height)) {
             (Image::File { path }, _) => crop(path, width, height, dest, false)?,
             (Image::Sized { .. }, Some(url)) => {
-                http.download(name, &url, dest)?;
-                // A server that ignored the size gets cropped here.
-                if image::image_dimensions(dest).ok() != Some((width, height)) {
-                    crop(dest, width, height, dest, false)?;
+                // Not to `dest`: that can be the photo on screen, and it isn't
+                // known yet whether this is a photo at all.
+                http.download(name, &url, &original)?;
+                if image::image_dimensions(&original).ok() == Some((width, height)) {
+                    store::rename(&original, dest)?;
+                } else {
+                    // The server ignored the size.
+                    crop(&original, width, height, dest, false)?;
                 }
             }
             (image, Some(url)) => {
