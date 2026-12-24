@@ -694,4 +694,109 @@ pub(crate) mod tests {
         // The decoded original is gone by the time the resized image is used.
         assert_eq!(live_while_used, 0);
     }
+
+    /// `upright` as a camera held at `orientation` (EXIF 1 to 8) stores it: a
+    /// JPEG with the sensor's pixels and a tag that says how to turn them.
+    pub fn jpeg_with_orientation(upright: &RgbImage, orientation: u8) -> Vec<u8> {
+        use image::imageops::{flip_horizontal, flip_vertical, rotate180, rotate270, rotate90};
+        // The opposite of what a viewer does for each value.
+        let stored = match orientation {
+            1 => upright.clone(),
+            2 => flip_horizontal(upright),
+            3 => rotate180(upright),
+            4 => flip_vertical(upright),
+            5 => rotate270(&flip_horizontal(upright)),
+            6 => rotate270(upright),
+            7 => rotate90(&flip_horizontal(upright)),
+            8 => rotate90(upright),
+            other => panic!("no such orientation: {other}"),
+        };
+        let mut jpg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpg, 95)
+            .encode_image(&stored)
+            .unwrap();
+        // A big-endian TIFF header and one directory with one SHORT, 0x0112.
+        let mut exif =
+            b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\0\0\0\0\0\0\0".to_vec();
+        exif[25] = orientation;
+        let len = (exif.len() + 2) as u16;
+        let mut file = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        file.extend(len.to_be_bytes());
+        file.extend(exif);
+        file.extend(&jpg[2..]);
+        file
+    }
+
+    /// Red, green, blue and white quarters, clockwise from the top left: no
+    /// two orientations of it look the same.
+    pub fn quarters(w: u32, h: u32) -> RgbImage {
+        RgbImage::from_fn(w, h, |x, y| match (x < w / 2, y < h / 2) {
+            (true, true) => Rgb([250, 0, 0]),
+            (false, true) => Rgb([0, 250, 0]),
+            (false, false) => Rgb([0, 0, 250]),
+            (true, false) => Rgb([250, 250, 250]),
+        })
+    }
+
+    /// The class of bug behind #110: whatever way up a file is stored, the
+    /// wallpaper is the upright photo.
+    #[test]
+    fn crop_turns_every_exif_orientation_upright() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("phone.jpg");
+        let dest = dir.path().join("out.jpg");
+        for (w, h) in [(300, 200), (200, 300)] {
+            let upright = quarters(w, h);
+            for orientation in 1..=8 {
+                let bytes = jpeg_with_orientation(&upright, orientation);
+                fs::write(&src, &bytes).unwrap();
+                crop(&src, 160, 90, &dest, false).unwrap();
+                let out = image::open(&dest).unwrap().into_rgb8();
+                assert_eq!(out.dimensions(), (160, 90), "orientation {orientation}");
+                for (x, y) in [(20, 10), (140, 10), (140, 80), (20, 80)] {
+                    let expected = quarters(160, 90).get_pixel(x, y).0;
+                    let got = out.get_pixel(x, y).0;
+                    assert!(
+                        got.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 20),
+                        "{w}x{h}, orientation {orientation}, ({x}, {y}): {got:?}, not {expected:?}"
+                    );
+                }
+                assert_eq!(fs::read(&src).unwrap(), bytes, "the original changed");
+            }
+        }
+    }
+
+    #[test]
+    fn a_portrait_is_refused_by_its_upright_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("phone.jpg");
+        let dest = dir.path().join("out.jpg");
+        for (w, h, orientation, refused) in [
+            (200, 300, 6, true),  // stored as landscape, 300x200
+            (300, 200, 6, false), // stored as portrait, 200x300
+        ] {
+            fs::write(&src, jpeg_with_orientation(&quarters(w, h), orientation)).unwrap();
+            let result = crop(&src, 160, 90, &dest, true);
+            assert_eq!(result.is_err(), refused, "upright {w}x{h}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn a_photo_without_an_orientation_or_with_1_keeps_its_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = RgbImage::from_fn(320, 180, |x, y| Rgb([x as u8, y as u8, 7]));
+        let tagged = jpeg_with_orientation(&photo, 1);
+        // The same JPEG without its EXIF segment.
+        let mut untagged = tagged[..2].to_vec();
+        untagged.extend(&tagged[4 + usize::from(tagged[5])..]);
+        for (name, bytes) in [("tagged.jpg", tagged), ("untagged.jpg", untagged)] {
+            let src = dir.path().join(name);
+            fs::write(&src, bytes).unwrap();
+            let new = dir.path().join("new.jpg");
+            let old = dir.path().join("old.jpg");
+            crop(&src, 160, 90, &new, false).unwrap();
+            previous_crop(&src, 160, 90, &old);
+            assert_eq!(fs::read(&new).unwrap(), fs::read(&old).unwrap(), "{name}");
+        }
+    }
 }

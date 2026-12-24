@@ -1933,3 +1933,48 @@ fn a_save_that_fails_part_way_leaves_nothing_and_the_next_one_is_whole() {
     assert_eq!(fs::metadata(&saved).unwrap().modified().unwrap(), before);
     assert_eq!(fs::read(&saved).unwrap(), photo);
 }
+
+/// `img` as a JPEG whose EXIF data says to show it turned as `orientation`
+/// (1 to 8).
+fn jpeg_with_orientation(img: &RgbImage, orientation: u8) -> Vec<u8> {
+    let mut jpg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 95)
+        .encode_image(img)
+        .unwrap();
+    let mut tiff =
+        b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\0\0\0\0\0\0\0".to_vec();
+    tiff[25] = orientation;
+    let len = (tiff.len() + 2) as u16;
+    let mut file = vec![0xFF, 0xD8, 0xFF, 0xE1, (len >> 8) as u8, len as u8];
+    file.extend_from_slice(&tiff);
+    file.extend_from_slice(&jpg[2..]);
+    file
+}
+
+#[test]
+fn a_favorite_with_an_exif_orientation_is_turned_upright() {
+    let mut w = World::new(config(&[SourceId::Favorites]), vec![screen("1", 160, 90)]);
+    fs::create_dir_all(w.favorites_dir()).unwrap();
+    // Red sky over blue sea, stored upside down with orientation 3 (turn by
+    // 180 degrees).
+    let stored = RgbImage::from_fn(300, 200, |_, y| {
+        if y < 100 {
+            Rgb([0, 0, 250])
+        } else {
+            Rgb([250, 0, 0])
+        }
+    });
+    let original = w.favorites_dir().join("phone.jpg");
+    let bytes = jpeg_with_orientation(&stored, 3);
+    fs::write(&original, &bytes).unwrap();
+
+    w.run(Command::Next(None));
+
+    let shown = w.state().current.unwrap().photos[0].file.clone();
+    let top = *image::open(shown).unwrap().to_rgb8().get_pixel(80, 10);
+    assert!(
+        top[0] > 200 && top[2] < 50,
+        "the red sky should be on top, got {top:?}"
+    );
+    assert_eq!(fs::read(&original).unwrap(), bytes, "the original changed");
+}
