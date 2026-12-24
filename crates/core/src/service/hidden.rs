@@ -151,3 +151,76 @@ impl Service {
         self.save_state();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::tests::candidate;
+    use crate::source::Image;
+
+    fn photo(source: SourceId, id: &str) -> Candidate {
+        let url = String::new();
+        candidate(source, id, Image::Full { url })
+    }
+
+    /// The favorite that saving `photo` makes.
+    fn copy_of(photo: &Candidate) -> Candidate {
+        let name = saved_name(photo.source, &photo.author, &photo.id);
+        self::photo(SourceId::Favorites, &favorites::id_of(&name))
+    }
+
+    fn listed(photo: &Candidate) -> [HiddenPhoto; 1] {
+        [HiddenPhoto {
+            source: photo.source,
+            id: photo.id.clone(),
+        }]
+    }
+
+    #[test]
+    fn a_long_title_and_its_saved_copy_are_hidden_together_and_no_other_photo_is() {
+        let title =
+            "A panoramic view of the old harbour and the lighthouse at sunset in late autumn";
+        for (one, other) in [
+            (
+                format!("{title}, part 1.jpg"),
+                format!("{title}, part 2.jpg"),
+            ),
+            ("山".repeat(90) + "1.jpg", "山".repeat(90) + "2.jpg"),
+            ("Bridge (north).jpg".into(), "Bridge [north].jpg".into()),
+        ] {
+            let one = photo(SourceId::Daily, &format!("commons-{one}"));
+            let other = photo(SourceId::Daily, &format!("commons-{other}"));
+            // Whichever of the two is hidden, the photo or its copy.
+            for hidden in [&one, &copy_of(&one)] {
+                let list = listed(hidden);
+                let hidden = HiddenPhotos::of(&list);
+                assert!(hidden.contains(&one), "{}", one.id);
+                assert!(hidden.contains(&copy_of(&one)), "{}", one.id);
+                assert!(!hidden.contains(&other), "{}", other.id);
+                assert!(!hidden.contains(&copy_of(&other)), "{}", other.id);
+            }
+        }
+    }
+
+    /// Before #114 a long ID was cut at 80 characters and nothing told the
+    /// rest apart. Those files and hidden entries are still there.
+    #[test]
+    fn copies_saved_under_the_older_names_are_still_covered() {
+        let long = "x".repeat(100);
+        for (id, older) in [
+            (
+                format!("commons-{long}.jpg"),
+                format!("fav-Ann - daily-commons-{}.jpg", &long[..72]),
+            ),
+            (
+                "commons-Bridge (north).jpg".into(),
+                "fav-Ann - daily-commons-Bridge _north_.jpg.jpg".into(),
+            ),
+        ] {
+            let original = photo(SourceId::Daily, &id);
+            let copy = photo(SourceId::Favorites, &older);
+            assert!(HiddenPhotos::of(&listed(&original)).contains(&copy), "{id}");
+            assert!(HiddenPhotos::of(&listed(&copy)).contains(&original), "{id}");
+        }
+    }
+}

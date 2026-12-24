@@ -242,4 +242,107 @@ mod tests {
         assert!(copy_whole(&root.path().join("gone.jpg"), &dir.join("b.jpg")).is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
+
+    /// The longest file name Linux and macOS allow, in bytes.
+    const LONGEST_NAME: usize = 255;
+
+    #[test]
+    fn every_saved_name_fits_on_the_disk_and_reads_back_as_its_source() {
+        // 1- to 4-byte characters.
+        for c in ['x', 'ж', '山', '𠮷'] {
+            for author in [1, 40, 80, 200] {
+                for id in [1, 40, 80, 200] {
+                    for source in SourceId::ALL {
+                        let author = c.to_string().repeat(author);
+                        let id = match source {
+                            SourceId::Daily => format!("commons-{}", c.to_string().repeat(id)),
+                            _ => c.to_string().repeat(id),
+                        };
+                        let name = saved_name(source, &author, &id);
+                        assert!(name.len() <= LONGEST_NAME, "{} bytes: {name}", name.len());
+                        if source == SourceId::Daily {
+                            let read = favorites::saved_photo(&favorites::id_of(&name))
+                                .map(|(source, _)| source);
+                            assert_eq!(read, Some(source), "{name}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Copies saved by earlier versions are still recognised.
+    #[test]
+    fn names_that_were_fine_stay_the_same() {
+        let long_author = "Ann ".repeat(30);
+        for (source, author, id, name) in [
+            (
+                SourceId::Unsplash,
+                "Ann / Lee",
+                "I-B7DT1Sfu8",
+                "Ann _ Lee - I-B7DT1Sfu8.jpg",
+            ),
+            (
+                SourceId::Pexels,
+                "Pixabay",
+                "417074",
+                "Pixabay - pexels-417074.jpg",
+            ),
+            (
+                SourceId::Wallhaven,
+                "Wallhaven",
+                "o3v5kl",
+                "Wallhaven - wallhaven-o3v5kl.jpg",
+            ),
+            (
+                SourceId::Daily,
+                "J Nemchinova/Getty Images",
+                "bing-20261030-Fjord",
+                "J Nemchinova_Getty Images - daily-bing-20261030-Fjord.jpg",
+            ),
+            (
+                SourceId::Daily,
+                "Олена (CC BY-SA 4.0)",
+                "commons-Церква взимку.jpg",
+                "Олена _CC BY-SA 4.0_ - daily-commons-Церква взимку.jpg.jpg",
+            ),
+            (
+                SourceId::Pexels,
+                &long_author,
+                "417074",
+                &format!("{} - pexels-417074.jpg", &long_author[..80]),
+            ),
+        ] {
+            assert_eq!(saved_name(source, author, id), name);
+            let copy = favorites::id_of(name);
+            assert_eq!(favorites::saved_photo(&copy), Some((source, id)), "{name}");
+        }
+    }
+
+    /// The class of bug behind #114, as for cache names (#59): what a safe
+    /// name replaces, trims or cuts must still tell two photos apart.
+    #[test]
+    fn photos_with_different_ids_never_share_a_saved_name() {
+        const LOSSY: [char; 6] = ['(', '[', '_', '/', '.', ' '];
+        let mut endings = vec![String::new()];
+        for _ in 0..3 {
+            endings = endings
+                .iter()
+                .flat_map(|s| LOSSY.iter().map(move |c| format!("{s}{c}")))
+                .chain(endings.iter().cloned())
+                .collect();
+        }
+        endings.sort();
+        endings.dedup();
+        for author in ["Ann", "ж".repeat(200).as_str()] {
+            for start in ["a", "x".repeat(80).as_str(), "山".repeat(80).as_str()] {
+                let mut seen = std::collections::HashSet::new();
+                for ending in &endings {
+                    let id = format!("commons-{start}{ending}");
+                    let name = saved_name(SourceId::Daily, author, &id);
+                    assert!(seen.insert(name), "{id:?} shares a name");
+                }
+            }
+        }
+    }
 }

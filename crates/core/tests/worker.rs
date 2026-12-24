@@ -1978,3 +1978,49 @@ fn a_favorite_with_an_exif_orientation_is_turned_upright() {
     );
     assert_eq!(fs::read(&original).unwrap(), bytes, "the original changed");
 }
+
+/// Makes Wikimedia Commons' picture of the day `title` by `artist`.
+fn potd(w: &World, title: &str, artist: &str) {
+    let image = format!("{}/wikipedia/commons/a/ab/x.jpg", w.api.url());
+    w.api.status(Route::Bing, 500);
+    w.api.reply(
+        Route::Wikimedia,
+        &format!(
+            r#"{{"image": {{"title": "File:{title}",
+            "thumbnail": {{"source": "{image}", "width": 640, "height": 427}},
+            "image": {{"source": "{image}", "width": 400, "height": 300}},
+            "file_page": "https://commons.wikimedia.org/wiki/File:x.jpg",
+            "artist": {{"text": "{artist}"}}, "license": {{"type": "CC BY-SA 4.0"}}}}}}"#
+        ),
+    );
+}
+
+#[test]
+fn a_photo_with_a_long_non_latin_name_can_be_saved_to_favorites() {
+    let mut w = World::new(config(&[SourceId::Daily]), vec![screen("1", 160, 90)]);
+    potd(
+        &w,
+        "Миколаївська церква та дзвіниця Свято-Троїцького монастиря взимку на світанку.jpg",
+        "Олександр Володимирович Константинопольський-Бондаренко молодший",
+    );
+    w.run(Command::Next(None));
+    let snap = w.run(Command::Favorite(Some(0)));
+    assert_eq!(snap.error, None);
+    assert_eq!(listing(&w.favorites_dir()).len(), 1);
+}
+
+#[test]
+fn two_photos_with_the_same_long_start_are_both_saved() {
+    let mut w = World::new(config(&[SourceId::Daily]), vec![screen("1", 160, 90)]);
+    for n in 1..=2 {
+        potd(
+            &w,
+            &format!("Panoramic view of the old harbour and the lighthouse at sunset in late autumn, part {n}.jpg"),
+            "Ann",
+        );
+        w.configure(|c| c.query = n.to_string()); // drops the queue and the prefetch
+        w.run(Command::Next(None));
+        w.run(Command::Favorite(Some(0)));
+        assert_eq!(fs::read_dir(w.favorites_dir()).unwrap().count(), n);
+    }
+}
