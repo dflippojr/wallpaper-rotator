@@ -113,6 +113,9 @@ pub struct Service {
     prefetch_over_cap: Option<Vec<Display>>,
     /// Sources resting after an error, until this time.
     resting: HashMap<SourceId, u64>,
+    /// Sources that couldn't give a new batch while they still had photos
+    /// queued. Those are used, but no batch is asked for until this time.
+    no_batches: HashMap<SourceId, u64>,
     /// The resting sources that had offered only hidden photos. They needn't
     /// rest once a photo leaves the hidden list.
     all_hidden: HashSet<SourceId>,
@@ -165,6 +168,7 @@ impl Service {
             placing_error: None,
             prefetch_over_cap: None,
             resting: HashMap::new(),
+            no_batches: HashMap::new(),
             all_hidden: HashSet::new(),
             last_hidden: None,
             rng: seed | 1,
@@ -347,6 +351,7 @@ impl Service {
                     self.state.pexels_pages = None;
                     self.last_failed_fetch = 0;
                     self.resting.clear();
+                    self.no_batches.clear();
                     self.all_hidden.clear();
                     self.prefetch_over_cap = None;
                 }
@@ -356,6 +361,7 @@ impl Service {
                 if config.keys(self.env_keys) != self.keys() {
                     self.last_failed_fetch = 0;
                     self.resting.clear();
+                    self.no_batches.clear();
                     self.all_hidden.clear();
                 }
                 self.config = config;
