@@ -1193,6 +1193,31 @@ fn a_cap_smaller_than_two_sets_does_not_refetch_every_tick() {
     );
 }
 
+/// #118: with one favorite the prefetched photo is the one on screen. It is
+/// one file, so it counts once and there is nothing to delete.
+#[test]
+fn cleanup_never_deletes_a_current_file_the_prefetch_shares() {
+    let (wp, hp) = (3400, 2300); // about 14 MB as a JPEG
+    let mut w = World::new(
+        Config {
+            cache_cap_mb: 20,
+            ..config(&[SourceId::Favorites])
+        },
+        vec![screen("1", wp, hp)],
+    );
+    fs::create_dir_all(w.favorites_dir()).unwrap();
+    noise(&w.favorites_dir().join("only.png"), wp, hp, 7);
+    w.run(Command::Next(None));
+    let state = w.state();
+    let current = state.current.unwrap();
+    assert!(
+        current.photos[0].file.exists(),
+        "cleanup deleted the photo on screen"
+    );
+    assert_eq!(state.next, Some(current));
+    assert!(!log_text(&w.paths).contains("cleanup removed"));
+}
+
 /// 11 MB per photo: one set fits under a 20 MB cap, two don't.
 const HEAVY: usize = 11 * 1024 * 1024;
 

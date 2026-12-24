@@ -411,6 +411,51 @@ mod tests {
         assert!(dir.path().join("cur.jpg").exists());
     }
 
+    /// #118: a small source repeats photos, so the two sets can share files.
+    #[test]
+    fn dropping_next_leaves_the_files_current_shares_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = |ids: [&str; 2]| Set {
+            photos: ids.map(|id| wallpaper(dir.path(), id, 400)).to_vec(),
+            spanned: None,
+        };
+        let current = set(["a", "shared"]);
+        let mut state = State {
+            current: Some(current.clone()),
+            next: Some(set(["shared", "b"])),
+            ..State::default()
+        };
+        // Three files of 400 bytes.
+        let report = cleanup(dir.path(), &mut state, 1200).unwrap();
+        assert_eq!(report, CleanupReport::default(), "each counted once");
+        assert!(state.next.is_some());
+
+        let report = cleanup(dir.path(), &mut state, 1199).unwrap();
+        assert!(report.dropped_next && state.next.is_none());
+        assert_eq!((report.removed_files, report.removed_bytes), (1, 400));
+        assert!(current.on_disk());
+        assert!(!dir.path().join("b.jpg").exists());
+    }
+
+    #[test]
+    fn a_next_set_without_files_of_its_own_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = one(dir.path(), "only", 600);
+        let mut state = State {
+            current: shared.clone(),
+            next: shared,
+            ..State::default()
+        };
+        // Under the cap when counted once, and over it: dropping the set
+        // would free nothing.
+        for cap in [1000, 100] {
+            let report = cleanup(dir.path(), &mut state, cap).unwrap();
+            assert_eq!(report, CleanupReport::default(), "cap {cap}");
+            assert!(state.current.as_ref().unwrap().on_disk());
+            assert_eq!(state.next, state.current);
+        }
+    }
+
     #[test]
     fn missing_images_dir_is_fine() {
         let dir = tempfile::tempdir().unwrap();
