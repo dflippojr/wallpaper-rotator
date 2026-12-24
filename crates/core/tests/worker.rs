@@ -2873,6 +2873,7 @@ fn a_save_that_fails_part_way_leaves_nothing_and_the_next_one_is_whole() {
 /// `store::NewFile`, so that a test can fill the disk or stop the app there.
 #[test]
 fn files_are_never_written_under_their_final_name() {
+    const CREATES: [&str; 2] = ["File::create(", "File::create_for_current_user("];
     // Developer tools and a test helper: none of them writes a user's file.
     const NOT_THE_APP: [&str; 3] = ["probe.rs", "live_sources.rs", "test_support.rs"];
     let core = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -2897,7 +2898,9 @@ fn files_are_never_written_under_their_final_name() {
                 assert!(!line.contains("fs::write("), "{at}");
                 if line.trim() == "file: File::create(path)?," && name == "store.rs" {
                     wrappers += 1; // `NewFile` itself.
-                } else if let Some((before, target)) = line.split_once("File::create(") {
+                    continue;
+                }
+                for (before, target) in CREATES.iter().filter_map(|c| line.split_once(c)) {
                     assert!(
                         before.ends_with("New")
                             && (target.starts_with("&part)") || target.starts_with("&tmp)")),
@@ -2909,7 +2912,7 @@ fn files_are_never_written_under_their_final_name() {
         }
     }
     assert!(
-        writes >= 4,
+        writes >= 5,
         "found only {writes} writes: is the scan broken?"
     );
     assert_eq!(wrappers, 1);
