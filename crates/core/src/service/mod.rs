@@ -94,6 +94,20 @@ pub struct Hooks {
     /// Called whenever the snapshot changes.
     pub notify: NotifyFn,
 }
+/// A source is left alone for `secs` from `since`.
+#[derive(Debug, Clone, Copy)]
+struct Rest {
+    since: u64,
+    secs: u64,
+}
+
+impl Rest {
+    /// Seconds left at `now`; 0 once it is over.
+    fn left(self, now: u64) -> u64 {
+        self.since.saturating_add(self.secs).saturating_sub(now)
+    }
+}
+
 pub struct Service {
     paths: Paths,
     config: Config,
@@ -114,11 +128,11 @@ pub struct Service {
     /// change; without this, every tick would download a set only to
     /// delete it again.
     prefetch_over_cap: Option<Vec<Display>>,
-    /// Sources resting after an error, until this time.
-    resting: HashMap<SourceId, u64>,
+    /// Sources resting after an error.
+    resting: HashMap<SourceId, Rest>,
     /// Sources that couldn't give a new batch while they still had photos
-    /// queued. Those are used, but no batch is asked for until this time.
-    no_batches: HashMap<SourceId, u64>,
+    /// queued. Those are used, but no batch is asked for until this is over.
+    no_batches: HashMap<SourceId, Rest>,
     /// The resting sources that had offered only hidden photos. They needn't
     /// rest once a photo leaves the hidden list.
     all_hidden: HashSet<SourceId>,
@@ -236,7 +250,28 @@ impl Service {
         }
     }
 
+    /// Every wait is counted from a time on the computer's clock. One from the
+    /// future means that clock has been put back (#117), so the wait starts
+    /// again now: it is never longer than usual, and never skipped.
+    fn restart_waits_from_the_future(&mut self) {
+        let now = self.now();
+        self.last_failed_fetch = self.last_failed_fetch.min(now);
+        let rests = self
+            .resting
+            .values_mut()
+            .chain(self.no_batches.values_mut());
+        for rest in rests {
+            rest.since = rest.since.min(now);
+        }
+        if self.state.last_rotated > now {
+            self.log("the last rotation is in the future, so the clock was changed");
+            self.state.last_rotated = now;
+            self.save_state();
+        }
+    }
+
     pub fn handle(&mut self, command: Command) {
+        self.restart_waits_from_the_future();
         match command {
             Command::Next(only) => {
                 self.notice = None;

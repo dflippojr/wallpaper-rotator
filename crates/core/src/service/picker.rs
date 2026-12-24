@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use super::hidden::{HiddenPhotos, OnlyHidden};
 use super::names::cache_stem;
 use super::rotation::wallpaper_from;
-use super::Service;
+use super::{Rest, Service};
 use crate::similar::Look;
 use crate::source::{unsplash, Candidate, Image, SourceId};
 use crate::store::{Set, Wallpaper};
@@ -71,15 +71,6 @@ fn coverage(photo: (u32, u32), size: (u32, u32)) -> f64 {
     w.min(h).min(1.0)
 }
 
-/// How long to leave a source alone after this error.
-fn rest_secs(e: &anyhow::Error) -> u64 {
-    if net::is_rate_limited(e) {
-        RATE_LIMIT_REST_SECS
-    } else {
-        ERROR_REST_SECS
-    }
-}
-
 /// Whether to ask for a fresh batch before using this best queued photo.
 fn needs_batch(best: Option<(usize, f64)>) -> bool {
     best.is_none_or(|(_, cover)| cover < GOOD_ENOUGH)
@@ -124,7 +115,7 @@ impl Service {
             .clone()
             .into_iter()
             .filter(|&s| self.usable(s))
-            .filter(|s| self.resting.get(s).is_none_or(|&until| now >= until))
+            .filter(|s| self.resting.get(s).is_none_or(|rest| rest.left(now) == 0))
             .filter(|&s| !self.gives_no_batch(s) || self.best_queued(s, (1, 1), used).is_some())
             .collect();
         order.dedup();
@@ -135,8 +126,20 @@ impl Service {
         order
     }
 
+    /// How long to leave a source alone after this error.
+    fn rest_after(&self, e: &anyhow::Error) -> Rest {
+        Rest {
+            since: self.now(),
+            secs: if net::is_rate_limited(e) {
+                RATE_LIMIT_REST_SECS
+            } else {
+                ERROR_REST_SECS
+            },
+        }
+    }
+
     fn rest(&mut self, source: SourceId, e: &anyhow::Error) {
-        self.resting.insert(source, self.now() + rest_secs(e));
+        self.resting.insert(source, self.rest_after(e));
         if e.is::<OnlyHidden>() {
             self.all_hidden.insert(source);
         } else {
@@ -240,7 +243,8 @@ impl Service {
                 .resting
                 .values()
                 .chain(self.no_batches.values())
-                .filter_map(|until| until.checked_sub(now))
+                .map(|rest| rest.left(now))
+                .filter(|&left| left > 0)
                 .min()
                 .unwrap_or(0)
                 .div_ceil(60);
@@ -340,7 +344,7 @@ impl Service {
     fn gives_no_batch(&self, source: SourceId) -> bool {
         self.no_batches
             .get(&source)
-            .is_some_and(|&until| self.now() < until)
+            .is_some_and(|rest| rest.left(self.now()) > 0)
     }
 
     /// Asks `source` for a new batch if it may be asked. Fails only if that
@@ -360,7 +364,7 @@ impl Service {
                 self.log(&format!("no new photos from {}: {e:#}", source.name()));
                 // The favorites folder is free to list again at any time.
                 if source != SourceId::Favorites {
-                    self.no_batches.insert(source, self.now() + rest_secs(&e));
+                    self.no_batches.insert(source, self.rest_after(&e));
                 }
                 Ok(false)
             }
