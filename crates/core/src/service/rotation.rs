@@ -44,7 +44,7 @@ impl Service {
         };
         self.busy = false;
         match result {
-            Ok(()) => self.error = None,
+            Ok(()) => self.error = self.save_error.clone(),
             Err(e) => {
                 self.last_failed_fetch = self.now();
                 self.fail(e);

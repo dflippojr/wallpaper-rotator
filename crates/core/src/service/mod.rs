@@ -123,6 +123,8 @@ pub struct Service {
     last_failed_fetch: u64,
     /// The error on show, if it says that placing the photos again failed.
     placing_error: Option<String>,
+    /// Why the state couldn't be saved, until it is. Every tick tries again.
+    save_error: Option<String>,
     /// The displays for which the cache cap had to drop a prefetched set.
     /// Prefetching waits until the cap, the sources or the displays
     /// change; without this, every tick would download a set only to
@@ -201,6 +203,7 @@ impl Service {
             notice: None,
             last_failed_fetch: 0,
             placing_error: None,
+            save_error: None,
             prefetch_over_cap: None,
             resting: HashMap::new(),
             no_batches: HashMap::new(),
@@ -321,6 +324,9 @@ impl Service {
                 self.publish();
             }
             Command::Tick => {
+                if self.save_error.is_some() {
+                    self.save_state();
+                }
                 self.check_displays();
                 if self.rotation_due() {
                     self.notice = None;
@@ -531,8 +537,24 @@ impl Service {
     }
 
     fn save_state(&mut self) {
-        if let Err(e) = self.state.save(&self.paths.state_file) {
-            self.fail(e);
+        match self.state.save(&self.paths.state_file) {
+            Ok(()) => {
+                let old = self.save_error.take();
+                if old.is_some() && old == self.error {
+                    self.error = None;
+                }
+            }
+            Err(e) => {
+                let message = self.scrub(&format!("{e:#}"));
+                if self.save_error.is_none() {
+                    self.log(&format!("error: {message}"));
+                    self.save_error = Some(message);
+                }
+                // What went wrong before this says more.
+                if self.error.is_none() {
+                    self.error = self.save_error.clone();
+                }
+            }
         }
     }
 
