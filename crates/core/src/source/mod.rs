@@ -861,4 +861,73 @@ pub(crate) mod tests {
         let error = format!("{:#}", decode_upright(&src).unwrap_err());
         assert!(error.contains("limit"), "{error}");
     }
+
+    /// The most bytes a fit may allocate at once, as a multiple of its output.
+    const FEW: usize = 4;
+
+    /// Fits a `w`x`h` photo and returns how many buffers were bigger than a
+    /// few times the output.
+    fn oversized_buffers((w, h): (u32, u32), (width, height): (u32, u32)) -> usize {
+        let photo = DynamicImage::ImageRgb8(RgbImage::from_pixel(w, h, Rgb([9, 9, 9])));
+        // The photo itself is as big as it is; only the fit is measured.
+        let output = width as usize * height as usize * 3;
+        let (size, oversized) = large_allocations(FEW * output + 1, || {
+            fit_rgb8(photo, width, height, |rgb| rgb.dimensions())
+        });
+        assert_eq!(size, (width, height), "from {w}x{h}");
+        oversized
+    }
+
+    /// The class of bug behind #116: memory depends on the photo's and the
+    /// display's size, whatever their shapes. Small displays first, so a
+    /// regression fails here and never gets to the gigabytes of a 4K one.
+    #[test]
+    fn no_shape_makes_the_fit_allocate_more_than_a_few_times_its_output() {
+        let displays = [(192, 108), (108, 192), (344, 144), (100, 100)];
+        for display in displays {
+            for photo in [
+                (400, 2),
+                (2, 400),
+                (400, 1),
+                (1, 400),
+                (1, 1),
+                (333, 7),
+                (7, 333),
+                (300, 200),
+                (200, 300),
+            ] {
+                assert_eq!(
+                    oversized_buffers(photo, display),
+                    0,
+                    "{photo:?} on {display:?}"
+                );
+            }
+        }
+        assert_eq!(oversized_buffers((4000, 20), (3840, 2160)), 0);
+    }
+
+    /// Red counts columns and green rows, one level per pixel, so the output
+    /// shows which part of the photo it is.
+    #[test]
+    fn ordinary_photos_show_the_same_part_as_before() {
+        for (w, h) in [(240, 160), (240, 135), (240, 180), (160, 240)] {
+            let photo =
+                DynamicImage::ImageRgb8(RgbImage::from_fn(w, h, |x, y| Rgb([x as u8, y as u8, 7])));
+            for (width, height) in [(320, 180), (96, 54), (180, 320), (54, 96)] {
+                let before = photo
+                    .resize_to_fill(width, height, FilterType::CatmullRom)
+                    .into_rgb8();
+                fit_rgb8(photo.clone(), width, height, |now| {
+                    assert_eq!(now.dimensions(), (width, height));
+                    for (x, y, pixel) in now.enumerate_pixels() {
+                        let was = before.get_pixel(x, y);
+                        assert!(
+                            pixel.0.iter().zip(was.0).all(|(a, b)| a.abs_diff(b) <= 1),
+                            "{w}x{h} on {width}x{height} at ({x}, {y}): {pixel:?}, was {was:?}"
+                        );
+                    }
+                });
+            }
+        }
+    }
 }

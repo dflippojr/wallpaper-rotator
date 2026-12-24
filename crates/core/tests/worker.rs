@@ -2024,3 +2024,35 @@ fn two_photos_with_the_same_long_start_are_both_saved() {
         assert_eq!(fs::read_dir(w.favorites_dir()).unwrap().count(), n);
     }
 }
+
+/// Scaled to cover a 4K display before it is cropped, this strip would take
+/// 2.8 GB. On Linux the rotation runs under a memory limit, so a failure
+/// can't take the computer down.
+#[test]
+fn a_thin_strip_in_favorites_does_not_exhaust_memory() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("ROTATOR_LIMITED_HOME").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        run_limited(
+            "a_thin_strip_in_favorites_does_not_exhaust_memory",
+            "ulimit -c 0; ulimit -v 1500000",
+            home.path(),
+        );
+        return;
+    }
+    let mut w = World::new(
+        config(&[SourceId::Favorites]),
+        vec![screen("1", 3840, 2160)],
+    );
+    w.add_favorites(&["normal.png"]);
+    RgbImage::from_pixel(4000, 20, Rgb([9, 9, 9]))
+        .save(w.favorites_dir().join("strip.png"))
+        .unwrap();
+    w.run(Command::Next(None)); // shows normal.png, then prefetches the strip
+    let next = w.state().next.expect("the strip is prefetched");
+    assert_eq!(next.photos[0].id, "fav-strip.png");
+    assert_eq!(
+        image::image_dimensions(&next.photos[0].file).unwrap(),
+        (3840, 2160)
+    );
+}
