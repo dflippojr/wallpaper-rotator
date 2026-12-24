@@ -45,10 +45,12 @@ const CLEAR_STEP: f32 = 1.0;
 const LIMIT: f32 = 0.3;
 /// Steps added to the difference, so a match needs some detail to rest on.
 const DOUBT: f32 = 2.0;
-/// The same between an upright and a wide photo, which share less.
-const DOUBT_TURNED: f32 = 3.0;
 /// How far apart (of 255) the average tints of two alike photos can be.
-const TINT_LIMIT: f32 = 12.0;
+const TINT_LIMIT: f32 = 18.0;
+/// The same between an upright and a wide photo. Two such crops share only a
+/// third of the picture, so there is less to go by.
+const DOUBT_TURNED: f32 = 3.0;
+const TINT_LIMIT_TURNED: f32 = 12.0;
 /// How far off the middle a crop is looked for, as a share of the photo's
 /// side, and in what steps.
 const REACH: f32 = 0.3;
@@ -294,10 +296,15 @@ impl Look {
 
     fn like(&self, old: &Fingerprint, views: &[Seen]) -> bool {
         let turned = (aspect_of(old.shape) < 1.0) != (self.aspect < 1.0);
+        let limit = if turned {
+            TINT_LIMIT_TURNED
+        } else {
+            TINT_LIMIT
+        };
         self.tint
             .iter()
             .zip(old.tint)
-            .all(|(new, old)| (new - f32::from(old)).abs() <= TINT_LIMIT)
+            .all(|(new, old)| (new - f32::from(old)).abs() <= limit)
             && views.iter().any(|seen| old.matches(seen, turned))
     }
 }
@@ -401,5 +408,306 @@ impl<'de> Deserialize<'de> for Recent {
         );
         recent.trim();
         Ok(recent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alloc_probe::{live, unwatch, watch};
+    use crate::source::write_jpeg;
+    use image::codecs::jpeg::JpegEncoder;
+    use image::imageops::{crop_imm, resize, FilterType};
+    use image::Rgb;
+
+    /// Set to measure more scenes and a 4K photo, in a release build:
+    /// `SIMILAR_REPORT=1 cargo test --release -p rotator-core similar -- --nocapture`
+    fn report() -> bool {
+        std::env::var_os("SIMILAR_REPORT").is_some()
+    }
+
+    struct Dice(u64);
+
+    impl Dice {
+        /// From `low` to `high`.
+        fn roll(&mut self, low: f32, high: f32) -> f32 {
+            // splitmix64
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut x = self.0;
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            low + (high - low) * ((x ^ (x >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+        }
+
+        fn color(&mut self, low: f32, high: f32) -> [f32; 3] {
+            [0; 3].map(|_| self.roll(low, high))
+        }
+    }
+
+    /// A generated landscape, 3:2 like most cameras: a sky with a sun over
+    /// ridges that get darker towards the front, and things standing in it.
+    fn scene(seed: u64) -> RgbImage {
+        const W: u32 = 240;
+        const H: u32 = 160;
+        let mut dice = Dice(seed.wrapping_mul(7919));
+        let (top, low) = (dice.color(20.0, 200.0), dice.color(90.0, 250.0));
+        let sun = [0.1, 0.05, 0.03].map(|least| dice.roll(least, least * 9.0));
+        let ridges: Vec<_> = (0..dice.roll(2.0, 5.0) as usize)
+            .map(|i| {
+                let waves = [2.0, 5.0, 11.0]
+                    .map(|f| (dice.roll(f * 0.5, f * 1.5), dice.roll(0.0, 6.3), 0.16 / f));
+                let shade = 1.0 - 0.2 * i as f32;
+                let color = dice.color(30.0, 190.0).map(|c| c * shade);
+                (
+                    0.35 + 0.17 * i as f32 + dice.roll(-0.08, 0.08),
+                    waves,
+                    color,
+                )
+            })
+            .collect();
+        let things: Vec<_> = (0..dice.roll(3.0, 14.0) as usize)
+            .map(|_| {
+                let (x, y) = (dice.roll(0.0, 1.5), dice.roll(0.3, 1.0));
+                let (w, h) = (dice.roll(0.01, 0.12), dice.roll(0.03, 0.2));
+                (x, y, w, h, dice.color(0.0, 255.0))
+            })
+            .collect();
+        RgbImage::from_fn(W, H, |px, py| {
+            let (x, y) = (px as f32 / H as f32, py as f32 / H as f32);
+            let mut color = [0, 1, 2].map(|i| top[i] + (low[i] - top[i]) * y);
+            if (x - sun[0] * 1.5).hypot(y - sun[1]) < sun[2] {
+                color = [250.0, 240.0, 210.0];
+            }
+            for (height, waves, shade) in &ridges {
+                let edge: f32 = waves.iter().map(|(f, at, a)| a * (f * x + at).sin()).sum();
+                if y > height + edge {
+                    color = shade.map(|c| c * (1.2 - 0.5 * y));
+                }
+            }
+            for (tx, ty, w, h, paint) in &things {
+                if ((x - tx) / w).powi(2) + ((y - ty) / h).powi(2) < 1.0 {
+                    color = *paint;
+                }
+            }
+            let grain = (px.wrapping_mul(7919) ^ py.wrapping_mul(104_729)) % 9;
+            Rgb(color.map(|c| (c + grain as f32 - 4.0).clamp(0.0, 255.0) as u8))
+        })
+    }
+
+    /// `photo` as a site would send it: cropped to `aspect` (`off` the middle,
+    /// -1 to 1), scaled to `width` and saved as a JPEG of this quality.
+    fn sent(photo: &RgbImage, aspect: f32, off: f32, width: u32, quality: u8) -> Look {
+        let (w, h) = (photo.width() as f32, photo.height() as f32);
+        let (cw, ch) = (w.min(h * aspect), h.min(w / aspect));
+        let at = |spare: f32| (spare / 2.0 * (1.0 + off)) as u32;
+        let cut = crop_imm(photo, at(w - cw), at(h - ch), cw as u32, ch as u32).to_image();
+        let height = (width as f32 / aspect).round() as u32;
+        let sized = resize(&cut, width, height, FilterType::Triangle);
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, quality)
+            .encode_image(&sized)
+            .unwrap();
+        Look::of(&image::load_from_memory(&jpeg).unwrap().into_rgb8())
+    }
+
+    fn like(new: &Look, old: &Look) -> bool {
+        let old = old.fingerprint();
+        new.like(&old, &new.views(old.shape))
+    }
+
+    const WIDE: f32 = 16.0 / 9.0;
+    const UPRIGHT: f32 = 9.0 / 16.0;
+
+    /// The numbers behind the limits: the same photo at another size, JPEG
+    /// quality and crop is found, and other photos aren't.
+    #[test]
+    fn the_limit_separates_the_same_photo_from_others() {
+        let count = if report() { 300 } else { 24 };
+        let scenes: Vec<RgbImage> = (1..=count).map(scene).collect();
+        let pairs = scenes.len() * (scenes.len() - 1);
+        let mut results = Vec::new();
+        for (was, shapes) in [
+            (WIDE, &[WIDE, 1.6, 21.0 / 9.0, 1.5, UPRIGHT][..]),
+            (UPRIGHT, &[UPRIGHT]),
+        ] {
+            let old: Vec<Fingerprint> = scenes
+                .iter()
+                .map(|s| sent(s, was, 0.0, 240, 90).fingerprint())
+                .collect();
+            for &shape in shapes {
+                // Off the middle too, unless hardly anything would be shared.
+                let offs: &[f32] = if shape < 1.0 {
+                    &[0.0]
+                } else {
+                    &[0.0, -0.8, 0.8]
+                };
+                let (mut missed, mut wrong) = (0, 0);
+                for (i, s) in scenes.iter().enumerate() {
+                    for &off in offs {
+                        let new = sent(s, shape, off, 160, 40);
+                        let views = new.views(old[i].shape);
+                        missed += usize::from(!new.like(&old[i], &views));
+                        if off == 0.0 {
+                            let alike = |j: &usize| *j != i && new.like(&old[*j], &views);
+                            wrong += (0..old.len()).filter(alike).count();
+                        }
+                    }
+                }
+                let same = scenes.len() * offs.len();
+                let missed = 100.0 * missed as f64 / same as f64;
+                let wrong = 100.0 * wrong as f64 / pairs as f64;
+                println!(
+                    "shape {shape:.2} against {was:.2}: {missed:.2} % of {same} copies missed, \
+                     {wrong:.4} % of {pairs} other pairs taken for the same"
+                );
+                results.push((was, shape, missed, wrong));
+            }
+        }
+        for (was, shape, missed, wrong) in results {
+            let turned = (was < 1.0) != (shape < 1.0);
+            let most = if turned { 45.0 } else { 3.0 };
+            assert!(missed <= most, "{shape} against {was}: {missed} % missed");
+            assert!(wrong <= 0.2, "{shape} against {was}: {wrong} % wrong");
+        }
+    }
+
+    /// The next photo of a series: the camera moved a little and it got darker.
+    #[test]
+    fn the_next_photo_of_a_series_is_alike() {
+        let found = (1..=20)
+            .filter(|&seed| {
+                let first = scene(seed);
+                let mut next = crop_imm(&first, 7, 3, 230, 154).to_image();
+                next.pixels_mut()
+                    .for_each(|p| p.0 = p.0.map(|c| (f32::from(c) * 0.92) as u8));
+                like(
+                    &sent(&next, WIDE, 0.0, 240, 85),
+                    &sent(&first, WIDE, 0.0, 240, 85),
+                )
+            })
+            .count();
+        assert!(found >= 17, "{found} of 20");
+    }
+
+    #[test]
+    fn the_same_picture_in_other_colors_is_another_photo() {
+        let day = scene(3);
+        let mut dusk = day.clone();
+        dusk.pixels_mut()
+            .for_each(|p| p.0[2] = (f32::from(p.0[2]) * 0.4) as u8);
+        let (day, dusk) = (
+            sent(&day, WIDE, 0.0, 240, 90),
+            sent(&dusk, WIDE, 0.0, 240, 90),
+        );
+        assert!(like(&day, &day));
+        assert!(!like(&dusk, &day));
+    }
+
+    /// Nothing tells two plain walls or two clear skies apart, so neither is
+    /// ever a reason to skip a photo.
+    #[test]
+    fn a_plain_photo_matches_nothing() {
+        let flat = Look::of(&RgbImage::from_pixel(320, 180, Rgb([30, 90, 160])));
+        let sky = Look::of(&RgbImage::from_fn(320, 180, |_, y| Rgb([y as u8, 90, 160])));
+        let photo = sent(&scene(1), WIDE, 0.0, 240, 90);
+        for (new, old) in [
+            (&flat, &flat),
+            (&sky, &sky),
+            (&photo, &flat),
+            (&flat, &photo),
+            (&photo, &sky),
+        ] {
+            assert!(!like(new, old));
+        }
+        // The smallest and thinnest images are no trouble either.
+        for (w, h) in [(1, 1), (4000, 1), (1, 4000)] {
+            let odd = Look::of(&RgbImage::from_pixel(w, h, Rgb([200, 10, 10])));
+            assert!(!like(&odd, &photo) && !like(&photo, &odd), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn the_newest_look_alike_counts_and_the_oldest_are_dropped() {
+        let looks: Vec<Look> = (1..=3)
+            .map(|s| sent(&scene(s), WIDE, 0.0, 240, 90))
+            .collect();
+        let mut recent = Recent::default();
+        assert!(recent.is_empty());
+        assert_eq!(recent.last_like(&looks[0]), None);
+        for i in [0, 1, 0, 2] {
+            recent.add(&looks[i]);
+        }
+        assert_eq!(recent.last_like(&looks[0]), Some(1));
+        assert_eq!(recent.last_like(&looks[1]), Some(2));
+
+        for _ in 0..RECENT_LIMIT - 2 {
+            recent.add(&looks[2]);
+        }
+        assert_eq!(recent.len(), RECENT_LIMIT);
+        assert_eq!(recent.last_like(&looks[1]), None, "the oldest went first");
+        assert_eq!(recent.last_like(&looks[0]), Some(RECENT_LIMIT - 1));
+    }
+
+    #[test]
+    fn a_full_list_is_saved_in_a_few_kilobytes_and_read_back() {
+        let mut dice = Dice(1);
+        let mut recent = Recent::default();
+        for _ in 0..RECENT_LIMIT {
+            let mut half = || u128::from(dice.roll(0.0, 1e6).to_bits()) * 0x1_0000_0001_0001;
+            recent.0.push(Fingerprint {
+                brighter: half() << 64 | half(),
+                shape: half() as u8,
+                tint: [half() as u8, half() as u8],
+            });
+        }
+        let saved = serde_json::to_string(&recent).unwrap();
+        println!("{RECENT_LIMIT} fingerprints: {} bytes saved", saved.len());
+        assert_eq!(saved.len(), RECENT_LIMIT * TEXT_LEN + 2);
+        let read: Recent = serde_json::from_str(&saved).unwrap();
+        assert_eq!(read, recent);
+
+        // One damaged character costs one fingerprint; a cut end, the last.
+        let damaged = saved.replacen(|c: char| c.is_ascii_alphanumeric(), "?", 1);
+        let read: Recent = serde_json::from_str(&damaged).unwrap();
+        assert_eq!(read.0, recent.0[1..]);
+        let cut = format!("{}\"", &saved[..saved.len() - 5]);
+        let read: Recent = serde_json::from_str(&cut).unwrap();
+        assert_eq!(read.0, recent.0[..RECENT_LIMIT - 1]);
+        // Too many, by hand or from a later version: the newest are kept.
+        let twice = format!("{}{}", &saved[..saved.len() - 1], &saved[1..]);
+        let read: Recent = serde_json::from_str(&twice).unwrap();
+        assert_eq!(read, recent);
+    }
+
+    /// What the check adds to a prefetch: one decoded copy of the photo, gone
+    /// again when it returns, and the time printed here.
+    #[test]
+    fn looking_at_a_photo_holds_one_decoded_copy_of_it() {
+        let (w, h) = if report() { (3840, 2160) } else { (640, 360) };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("photo.jpg");
+        write_jpeg(&resize(&scene(1), w, h, FilterType::Triangle), &file).unwrap();
+        let mut recent = Recent::default();
+        // The worst case: nothing matches, and every screen shape is there.
+        for i in 0..RECENT_LIMIT {
+            let aspect = [WIDE, 1.6, 1.5, UPRIGHT][i % 4];
+            recent.add(&sent(&scene(2 + i as u64 % 8), aspect, 0.0, 160, 90));
+        }
+
+        watch(w as usize * h as usize * 3);
+        let start = std::time::Instant::now();
+        let look = Look::read(&file).unwrap();
+        let read = start.elapsed();
+        let left = live();
+        let copies = unwatch();
+        let start = std::time::Instant::now();
+        let found = recent.last_like(&look);
+        println!(
+            "{w}x{h}: read in {read:?}, compared with {RECENT_LIMIT} in {:?}",
+            start.elapsed()
+        );
+        assert_eq!((copies, left), (1, 0), "full-size buffers made, and left");
+        assert_eq!(found, None);
+        assert!(Look::read(&dir.path().join("none.jpg")).is_err());
     }
 }

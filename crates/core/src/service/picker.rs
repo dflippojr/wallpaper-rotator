@@ -485,6 +485,40 @@ mod tests {
         }
     }
 
+    /// Five photos wait, all like one shown before: three are looked at, and
+    /// of those the one whose look-alike is longest ago is used.
+    #[test]
+    fn of_three_look_alikes_the_one_seen_longest_ago_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut svc = service(dir.path());
+        svc.config.access_key = "unused-test-key".into();
+        let waiting = [2, 1, 3, 0, 4].map(|number: u32| {
+            let path = dir.path().join(format!("{number}.png"));
+            let image = image::RgbImage::from_fn(320, 180, |x, y| {
+                let (x, y, n) = (x as f32 / 32.0, y as f32 / 32.0, number as f32 + 1.0);
+                let light = (x * n.sqrt()).sin() + (y * 1.7 + n * x.cos()).cos();
+                image::Rgb([(light * 60.0 + 125.0) as u8; 3])
+            });
+            image.save(&path).unwrap();
+            let image = Image::File { path };
+            crate::source::tests::candidate(SourceId::Unsplash, &number.to_string(), image)
+        });
+        for number in 0..5 {
+            let look = Look::read(&dir.path().join(format!("{number}.png"))).unwrap();
+            assert_eq!(svc.state.recent.last_like(&look), None);
+            svc.state.recent.add(&look);
+        }
+        svc.state.queue.insert(SourceId::Unsplash, waiting.to_vec());
+
+        let mut round = Round::new(None);
+        let photo = svc.photo_for((160, 90), None, &mut round).unwrap();
+
+        assert_eq!(photo.id, "1", "2, 1 and 3 were looked at");
+        assert_eq!(svc.state.queue[&SourceId::Unsplash].len(), 2);
+        let look = Look::read(&photo.file).unwrap();
+        assert_eq!(svc.state.recent.last_like(&look), Some(0), "remembered");
+    }
+
     #[test]
     fn coverage_prefers_photos_that_fill_the_display() {
         let monitor = (3840, 2160);

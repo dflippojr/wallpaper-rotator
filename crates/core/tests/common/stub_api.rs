@@ -117,6 +117,8 @@ struct Shared {
     requests: Vec<Request>,
     /// Bytes added after every image's end marker.
     image_padding: usize,
+    /// Which picture an image path shows; without it, all are one flat color.
+    pictures: Option<fn(&str) -> u32>,
 }
 
 pub struct StubApi {
@@ -191,6 +193,13 @@ impl StubApi {
         self.shared.lock().unwrap().image_padding = bytes;
     }
 
+    /// Serves pictures with something on them from now on: the one `number`
+    /// gives for the image's path. The same number is the same picture.
+    #[allow(dead_code)] // Used by the worker journeys, not tests/probe.rs.
+    pub fn draw_images(&self, number: fn(&str) -> u32) {
+        self.shared.lock().unwrap().pictures = Some(number);
+    }
+
     /// Every request so far, oldest first.
     pub fn requests(&self) -> Vec<Request> {
         self.shared.lock().unwrap().requests.clone()
@@ -250,13 +259,14 @@ fn serve(stream: TcpStream, addr: &str, shared: &Mutex<Shared>) -> std::io::Resu
         headers,
         route,
     };
-    let (status, body, padding) = {
+    let (status, body, padding, pictures) = {
         let mut shared = shared.lock().unwrap();
         shared.requests.push(request.clone());
         (
             shared.statuses.get(&route).copied().unwrap_or(200),
             shared.bodies.get(&route).cloned(),
             shared.image_padding,
+            shared.pictures,
         )
     };
 
@@ -273,7 +283,11 @@ fn serve(stream: TcpStream, addr: &str, shared: &Mutex<Shared>) -> std::io::Resu
             rewrite(&read_fixture(fixture), addr).into_bytes(),
         )
     } else {
-        let mut image = jpeg(image_size(&request));
+        let (width, height) = image_size(&request);
+        let mut image = jpeg(&match pictures {
+            Some(number) => picture(number(&request.path), width, height),
+            None => RgbImage::from_pixel(width, height, Rgb([30, 90, 160])),
+        });
         image.resize(image.len() + padding, 0);
         ("image/jpeg", image)
     };
@@ -310,11 +324,26 @@ fn image_size(request: &Request) -> (u32, u32) {
     }
 }
 
-fn jpeg((width, height): (u32, u32)) -> Vec<u8> {
+/// Picture number `number`: soft patches, laid out differently for each.
+pub fn picture(number: u32, width: u32, height: u32) -> RgbImage {
+    let patches = RgbImage::from_fn(9, 7, |x, y| {
+        let mut n = (number * 1009 + y * 31 + x + 1).wrapping_mul(0x9e37_79b1);
+        n = (n ^ (n >> 15)).wrapping_mul(0x85eb_ca77);
+        let light = (n >> 24) as u8;
+        Rgb([light, light, 100])
+    });
+    image::imageops::resize(
+        &patches,
+        width,
+        height,
+        image::imageops::FilterType::Triangle,
+    )
+}
+
+fn jpeg(img: &RgbImage) -> Vec<u8> {
     let mut out = Vec::new();
-    let img = RgbImage::from_pixel(width, height, Rgb([30, 90, 160]));
     JpegEncoder::new_with_quality(&mut out, 80)
-        .encode_image(&img)
+        .encode_image(img)
         .unwrap();
     out
 }
