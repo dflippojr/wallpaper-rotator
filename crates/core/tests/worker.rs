@@ -386,6 +386,49 @@ fn per_display_refresh_changes_only_that_display() {
     assert_ne!(snap.current[0].id, shared);
 }
 
+/// Two displays with a favorite each, and the option for that just turned off.
+fn per_display_just_turned_off() -> World {
+    let mut w = World::new(
+        Config {
+            per_display: true,
+            ..config(&[SourceId::Favorites])
+        },
+        vec![at("1", 0), at("2", 160)],
+    );
+    w.add_favorites(&["a.png", "b.png", "c.png", "d.png", "e.png", "f.png"]);
+    w.run(Command::Next(None));
+    let snap = w.configure(|c| c.per_display = false);
+    assert_eq!(snap.current.len(), 2, "until the next rotation");
+    w
+}
+
+/// #119: the popover's refresh names a photo while it lists two.
+#[test]
+fn refresh_after_turning_per_display_off_gives_one_photo() {
+    for index in [0, 1] {
+        let mut w = per_display_just_turned_off();
+        let next = w.state().next.expect("a shared photo is prefetched");
+        let snap = w.run(Command::Next(Some(index)));
+        assert_eq!(snap.error, None);
+        assert_eq!(snap.current.len(), 1);
+        assert_eq!(w.state().current, Some(next), "the prefetched one");
+        assert!(matches!(w.applied().last(), Some(Layout::Same(_))));
+    }
+}
+
+#[test]
+fn hiding_after_turning_per_display_off_gives_one_photo() {
+    for index in [0, 1] {
+        let mut w = per_display_just_turned_off();
+        let (hidden, snap) = hide(&mut w, index);
+        assert_eq!((snap.error, snap.hidden_count), (None, 1));
+        assert_eq!(snap.current.len(), 1);
+        assert_eq!(snap.current[0].display, None);
+        assert!(!chosen(&w).contains(&hidden));
+        assert_eq!(w.cached_files(), kept(&w));
+    }
+}
+
 #[test]
 fn per_display_refresh_without_a_ready_photo_skips_current_and_prefetched() {
     // Favorites cover only half of the second display, so every pick for it
