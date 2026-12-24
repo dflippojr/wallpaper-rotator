@@ -1197,10 +1197,10 @@ fn a_cap_smaller_than_two_sets_does_not_refetch_every_tick() {
 /// one file, so it counts once and there is nothing to delete.
 #[test]
 fn cleanup_never_deletes_a_current_file_the_prefetch_shares() {
-    let (wp, hp) = (3400, 2300); // about 14 MB as a JPEG
+    let (wp, hp) = (700, 500); // about 0.6 MB as a JPEG
     let mut w = World::new(
         Config {
-            cache_cap_mb: 20,
+            cache_cap_mb: 1,
             ..config(&[SourceId::Favorites])
         },
         vec![screen("1", wp, hp)],
@@ -1210,6 +1210,8 @@ fn cleanup_never_deletes_a_current_file_the_prefetch_shares() {
     w.run(Command::Next(None));
     let state = w.state();
     let current = state.current.unwrap();
+    let size = fs::metadata(w.favorites_dir().join("only.png")).unwrap();
+    assert!(size.len() > 1024 * 1024 / 2, "two of these don't fit");
     assert!(
         current.photos[0].file.exists(),
         "cleanup deleted the photo on screen"

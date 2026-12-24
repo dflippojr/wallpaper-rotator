@@ -272,8 +272,8 @@ pub struct CleanupReport {
 }
 
 /// Deletes every image except the current and prefetched sets, then drops
-/// the prefetched set too if the cache is still over `cap_bytes`. The
-/// current set is never deleted. Deletes nothing while the state says
+/// the prefetched set too if the cache is still over `cap_bytes`. No file of
+/// the current set is ever deleted. Deletes nothing while the state says
 /// `keep_cache`.
 pub fn cleanup(images_dir: &Path, state: &mut State, cap_bytes: u64) -> Result<CleanupReport> {
     let mut report = CleanupReport::default();
@@ -306,24 +306,28 @@ pub fn cleanup(images_dir: &Path, state: &mut State, cap_bytes: u64) -> Result<C
         }
     }
 
-    let size_of = |set: &Option<Set>| -> u64 {
-        set.iter()
-            .flat_map(Set::files)
-            .filter_map(|f| fs::metadata(f).ok())
-            .map(|m| m.len())
-            .sum()
+    // A small source repeats photos, so both sets can use one file: it counts
+    // once, and it stays as long as the current set needs it.
+    let size = |file: &Path| fs::metadata(file).map_or(0, |m| m.len());
+    let files_of = |set: &Option<Set>| -> HashSet<PathBuf> {
+        let files = set.iter().flat_map(Set::files);
+        files.map(Path::to_path_buf).collect()
     };
-    if size_of(&state.current) + size_of(&state.next) > cap_bytes {
-        if let Some(next) = state.next.take() {
-            for file in next.files() {
-                let size = fs::metadata(file).map(|m| m.len()).unwrap_or(0);
-                if fs::remove_file(file).is_ok() {
-                    report.removed_files += 1;
-                    report.removed_bytes += size;
-                }
+    let current = files_of(&state.current);
+    let mut only_next = files_of(&state.next);
+    only_next.retain(|file| !current.contains(file));
+    let total = |files: &HashSet<PathBuf>| files.iter().map(|f| size(f)).sum::<u64>();
+    let freed = total(&only_next);
+    if freed > 0 && total(&current) + freed > cap_bytes {
+        state.next = None;
+        for file in only_next {
+            let size = size(&file);
+            if fs::remove_file(&file).is_ok() {
+                report.removed_files += 1;
+                report.removed_bytes += size;
             }
-            report.dropped_next = true;
         }
+        report.dropped_next = true;
     }
     Ok(report)
 }
