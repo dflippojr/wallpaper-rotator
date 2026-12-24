@@ -10,7 +10,7 @@ use super::names::cache_stem;
 use super::rotation::wallpaper_from;
 use super::Service;
 use crate::similar::Look;
-use crate::source::{unsplash, Candidate, SourceId};
+use crate::source::{unsplash, Candidate, Image, SourceId};
 use crate::store::{Set, Wallpaper};
 use crate::wallpaper::Display;
 use crate::{net, now, source};
@@ -70,6 +70,12 @@ fn coverage(photo: (u32, u32), size: (u32, u32)) -> f64 {
     let h = f64::from(photo.1) / f64::from(size.1.max(1));
     w.min(h).min(1.0)
 }
+
+/// Whether to ask for a fresh batch before using this best queued photo.
+fn needs_batch(best: Option<(usize, f64)>) -> bool {
+    best.is_none_or(|(_, cover)| cover < GOOD_ENOUGH)
+}
+
 impl Service {
     /// Whether a source can be asked at all (it has the key it needs).
     fn usable(&self, source: SourceId) -> bool {
@@ -246,9 +252,9 @@ impl Service {
             if !self.config.sources.contains(&source) {
                 continue;
             }
-            let fits = |best: Option<(usize, f64)>| best.is_some_and(|(_, c)| c >= GOOD_ENOUGH);
-            if !fits(self.best_queued(source, size, &round.used)) && !round.asked.contains(&source)
-            {
+            let changed = self.drop_deleted_favorites(source);
+            let best = self.best_queued(source, size, &round.used);
+            if (changed || needs_batch(best)) && !round.asked.contains(&source) {
                 round.asked.insert(source);
                 if let Err(e) = self.refill(source, size) {
                     self.log(&format!("{} skipped: {e:#}", source.name()));
@@ -276,12 +282,14 @@ impl Service {
         display: &Option<Display>,
         round: &mut Round,
     ) -> Result<Wallpaper> {
+        // A folder that lost files may have gained some.
+        let changed = self.drop_deleted_favorites(source);
         let mut refilled = false;
         let mut offered_hidden = false;
         let mut tries = 0;
         loop {
             let best = self.best_queued(source, size, &round.used);
-            if !refilled && best.is_none_or(|(_, cover)| cover < GOOD_ENOUGH) {
+            if !refilled && (changed || needs_batch(best)) {
                 round.asked.insert(source);
                 offered_hidden = self.refill(source, size)?;
                 refilled = true;
@@ -311,6 +319,17 @@ impl Service {
                 }
             }
         }
+    }
+
+    /// Takes favorites whose file is gone off the queue, and returns whether
+    /// there were any. A deleted file is the user's doing, not a failed try.
+    fn drop_deleted_favorites(&mut self, source: SourceId) -> bool {
+        let Some(queue) = self.state.queue.get_mut(&source) else {
+            return false;
+        };
+        let before = queue.len();
+        queue.retain(|c| !matches!(&c.image, Image::File { path } if !path.exists()));
+        queue.len() < before
     }
 
     /// Takes the photo at `index` off `source`'s queue and downloads it.
@@ -445,7 +464,6 @@ mod tests {
     use super::*;
     use crate::service::test_support::{photo, screen, service};
     use crate::source::tests::png;
-    use crate::source::Image;
 
     #[test]
     fn small_unsplash_pool_prefers_photos_outside_the_current_set() {
