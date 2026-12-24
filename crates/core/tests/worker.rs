@@ -1935,6 +1935,80 @@ fn a_saved_key_on_a_broken_line_stays_out_of_the_log() {
     assert!(!snap.error.unwrap().contains(secret));
 }
 
+/// The settings are for the current user only from the first start on, also
+/// when nobody saves them, and also when they can't be parsed.
+#[cfg(unix)]
+#[test]
+fn starting_limits_an_existing_config_to_the_current_user() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let valid = &b"query = \"mountains\" # mine\n"[..];
+    for (bytes, before, after) in [
+        (valid, 0o644, 0o600),
+        (valid, 0o640, 0o600),
+        (valid, 0o604, 0o600),
+        (BROKEN_CONFIGS[0].1, 0o644, 0o600),
+        // These are for the current user already, so they stay as they are.
+        (valid, 0o600, 0o600),
+        (valid, 0o400, 0o400),
+    ] {
+        let w = World::with_config_file(bytes, vec![]);
+        let file = w.paths.config_file.clone();
+        fs::set_permissions(&file, fs::Permissions::from_mode(before)).unwrap();
+        let written = fs::metadata(&file).unwrap().modified().unwrap();
+
+        let w = w.restart();
+
+        let now = fs::metadata(&file).unwrap();
+        let mode = now.permissions().mode() & 0o777;
+        assert_eq!(format!("{mode:o}"), format!("{after:o}"), "was {before:o}");
+        assert_eq!(now.modified().unwrap(), written);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        assert!(!log_text(&w.paths).contains("current user"));
+    }
+}
+
+/// A link can lead to a file that isn't the app's to change.
+#[cfg(unix)]
+#[test]
+fn starting_leaves_a_config_behind_a_link_as_it_is() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let mut w = World::with_config_file(b"", vec![]);
+    let file = w.paths.config_file.clone();
+    let target = file.with_file_name("elsewhere.toml");
+    fs::write(&target, "query = \"mountains\"\n").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::remove_file(&file).unwrap();
+    symlink(&target, &file).unwrap();
+
+    w = w.restart();
+
+    assert_eq!(w.svc.snapshot().settings.query, "mountains");
+    assert!(file.is_symlink());
+    let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(format!("{mode:o}"), "644");
+}
+
+/// Linux never lets anybody change the mode of this file, so it stands in
+/// for a config on a disk that refuses.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_config_whose_mode_cannot_change_is_logged_and_the_worker_starts() {
+    let mut w = World::with_config_file(b"", vec![]);
+    w.paths.config_file = "/proc/self/status".into();
+
+    let w = w.restart();
+
+    let log = log_text(&w.paths);
+    let line = log
+        .lines()
+        .find(|l| l.contains("current user"))
+        .unwrap_or_else(|| panic!("not logged: {log}"));
+    assert!(line.contains("not permitted"), "{line}");
+    assert!(!line.contains("/proc"), "{line}");
+}
+
 #[test]
 fn only_a_saved_config_decides_the_login_item() {
     // Defaults say true, so a fallback that passed them on would turn the
