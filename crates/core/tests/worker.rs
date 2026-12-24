@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use common::stub_api::Route;
+use common::stub_api::{picture, Route};
 use common::{config, screen, World, PEXELS_KEY, UNSPLASH_KEY};
 use image::{Rgb, RgbImage};
 use rotator_core::config::Config;
@@ -1844,6 +1844,189 @@ fn a_photo_and_its_copy_in_favorites_are_hidden_together() {
         w.run(Command::Next(None));
         assert!(!chosen(&w).contains(&original));
     }
+}
+
+/// The IDs on screen and prefetched.
+fn current_and_next(w: &World) -> (String, String) {
+    let state = w.state();
+    let id = |set: Option<rotator_core::store::Set>| set.unwrap().photos[0].id.clone();
+    (id(state.current), id(state.next))
+}
+
+/// Three of Wallhaven's four photos are one picture (#108). Two of them are
+/// never shown one after the other, and the search for another photo happens
+/// ahead: "Next" shows the prefetched photo without downloading anything.
+#[test]
+fn a_photo_that_looks_like_a_recent_one_is_passed_over_ahead_of_time() {
+    for _ in 0..4 {
+        let mut w = World::new(config(&[SourceId::Wallhaven]), vec![screen("1", 160, 90)]);
+        w.api
+            .draw_images(|path| if path.contains("pk97re") { 2 } else { 1 });
+
+        w.run(Command::Next(None));
+
+        let (first, next) = current_and_next(&w);
+        assert_eq!(
+            [&first, &next].iter().filter(|id| **id == "pk97re").count(),
+            1,
+            "{first} and {next} are the same picture"
+        );
+        // The first photo, then at most three looks for the prefetch.
+        assert!((2..=4).contains(&w.api.to(Route::Image).len()));
+        assert_eq!(w.cached_files(), kept(&w), "the others are deleted");
+        assert_eq!(w.state().recent.len(), 2);
+
+        // No image can be downloaded any more, and Next still works.
+        w.api.status(Route::Image, 500);
+        let snap = w.run(Command::Next(None));
+        assert_eq!(snap.error, None);
+        assert_eq!(snap.current[0].id, next);
+    }
+}
+
+/// With nothing but look-alikes, each rotation looks at three photos and then
+/// shows one of them. The user hears nothing of it.
+#[test]
+fn only_look_alikes_still_rotate_after_three_looks() {
+    let mut w = World::new(config(&[SourceId::Wallhaven]), vec![screen("1", 160, 90)]);
+    w.api.draw_images(|_| 1);
+
+    let snap = w.run(Command::Next(None));
+
+    assert_eq!((snap.error, snap.notice), (None, None));
+    assert_eq!(
+        w.api.to(Route::Image).len(),
+        1 + 3,
+        "one shown, three looks"
+    );
+    for round in 0..5 {
+        let (shown, next) = current_and_next(&w);
+        assert_ne!(shown, next);
+        let before = w.api.to(Route::Image).len();
+        let snap = w.run(Command::Next(None));
+        assert_eq!((snap.error, snap.notice), (None, None), "round {round}");
+        assert_eq!(snap.current[0].id, next);
+        assert!(w.api.to(Route::Image).len() - before <= 3);
+        assert_eq!(w.cached_files(), kept(&w));
+    }
+    assert_eq!(w.applied().len(), 6);
+}
+
+/// The limit is for the rotation, not for each display.
+#[test]
+fn displays_share_the_three_looks_of_a_rotation() {
+    let mut w = World::new(
+        Config {
+            per_display: true,
+            ..config(&[SourceId::Unsplash])
+        },
+        vec![screen("1", 160, 90), screen("2", 120, 80)],
+    );
+    w.api.draw_images(|_| 1);
+
+    let snap = w.run(Command::Next(None));
+
+    assert_eq!(snap.error, None);
+    assert_eq!(snap.current.len(), 2);
+    assert_ne!(snap.current[0].id, snap.current[1].id);
+    let sizes: Vec<_> = w
+        .api
+        .to(Route::Image)
+        .iter()
+        .map(|r| r.param("w").unwrap().to_string())
+        .collect();
+    // One fresh photo for the first display; one and two more for the second.
+    assert_eq!(sizes[..4], ["160", "120", "120", "120"]);
+}
+
+/// One photo is all the source has: it stays, and the source isn't treated as
+/// failing or asked again and again.
+#[test]
+fn a_collection_of_one_photo_keeps_working() {
+    let mut w = World::new(config(&[SourceId::Pexels]), vec![screen("1", 160, 90)]);
+    w.api.draw_images(|_| 1);
+    for round in 1..=4 {
+        let snap = w.run(Command::Next(None));
+        assert_eq!((snap.error, snap.notice), (None, None));
+        assert_eq!(snap.current[0].id, "417074");
+        assert_eq!(w.applied().len(), round);
+        // One batch for the photo and one for the prefetch, as before.
+        assert!(w.api.to(Route::PexelsCurated).len() <= round + 1);
+        assert!(w.api.to(Route::Image).len() <= round + 1);
+    }
+}
+
+/// A source that fails while only a better photo is wanted costs nothing:
+/// the look-alike is used, without an error or a notice.
+#[test]
+fn a_failure_while_looking_for_another_photo_is_quiet() {
+    for (route, status) in [(Route::UnsplashRandom, 429), (Route::Image, 500)] {
+        let mut w = World::new(config(&[SourceId::Unsplash]), vec![screen("1", 160, 90)]);
+        w.api.draw_images(|_| 1);
+        // Four photos: one on screen, three looked at for the prefetch.
+        w.run(Command::Next(None));
+        w.run(Command::Next(None));
+        w.api.status(route, status);
+        let (_, next) = current_and_next(&w);
+        let snap = w.run(Command::Next(None));
+        assert_eq!((snap.error, snap.notice), (None, None));
+        assert_eq!(snap.current[0].id, next);
+        assert!(log_text(&w.paths).contains("Unsplash skipped"), "it failed");
+        assert_eq!(w.cached_files().len(), kept(&w).len());
+    }
+}
+
+/// The user chose these, so a series among them is shown in full; a photo
+/// from elsewhere that looks like one just shown is still passed over.
+#[test]
+fn favorites_that_look_alike_are_all_shown() {
+    let mut w = World::new(config(&[SourceId::Favorites]), vec![screen("1", 160, 90)]);
+    w.add_favorites(&[]);
+    for name in ["Ann - a1.png", "Bo - b2.png", "Cy - c3.png"] {
+        picture(1, 400, 300)
+            .save(w.favorites_dir().join(name))
+            .unwrap();
+    }
+    let mut seen = HashSet::new();
+    for _ in 0..3 {
+        seen.insert(w.run(Command::Next(None)).current[0].id.clone());
+    }
+    assert_eq!(seen.len(), 3, "a shuffle bag, as without look-alikes");
+    assert!(!log_text(&w.paths).contains("looks like"));
+
+    w.api
+        .draw_images(|path| if path.contains("pk97re") { 2 } else { 1 });
+    w.configure(|c| c.sources = vec![SourceId::Wallhaven]);
+    let (_, next) = current_and_next(&w);
+    assert!(
+        next == "pk97re" || log_text(&w.paths).matches("looks like").count() == 3,
+        "{next} looks like the favorite on screen"
+    );
+}
+
+/// What was shown before a restart still counts after it, and a damaged list
+/// only means starting a new one.
+#[test]
+fn recent_photos_are_remembered_across_a_restart_and_damage() {
+    let mut w = World::new(config(&[SourceId::Wallhaven]), vec![screen("1", 160, 90)]);
+    w.api.draw_images(|_| 1);
+    w.run(Command::Next(None));
+    hide(&mut w, 0);
+    let before = w.state();
+    let mut w = w.restart();
+    assert_eq!(w.state().recent, before.recent);
+
+    let file = w.paths.state_file.clone();
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    saved["recent"] = serde_json::json!({"not": ["a", "list"]});
+    fs::write(&file, saved.to_string()).unwrap();
+    w = w.restart();
+    let snap = w.run(Command::Next(None));
+    assert_eq!((snap.error, snap.hidden_count), (None, 1));
+    let state = w.state();
+    assert_eq!(state.hidden, before.hidden);
+    assert!(!state.recent.is_empty() && state.recent.len() < before.recent.len());
 }
 
 // ---- Favorites: cut off, sideways, long-named and huge (#113, #110, #114, #116) ----

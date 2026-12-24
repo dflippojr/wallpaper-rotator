@@ -43,6 +43,7 @@ How the mix works:
 - Each source's answer is a batch (up to 30 for Unsplash), kept in a queue, so most rotations need no search request. Unsplash's required download report still counts.
 - A source that fails rests for 10 minutes, or 20 after a rate limit, and the popover says what filled in, for example "Unsplash is rate-limited, so this one is from Pexels".
 - Photos you hid are skipped in every batch. The list holds the last 2,000, by source and photo ID; a photo and the copy "Save to Favorites" made of it count as one. A source that offers only hidden photos rests for 10 minutes like one that failed.
+- A photo that looks almost the same as one of the last 200 is passed over, even from another source, at another size or cropped to another screen. The app looks at up to three photos per rotation, while downloading ahead, and if all look familiar it uses the one whose look-alike was longest ago. Favorites are never passed over. Only a fingerprint of 19 bytes per photo is kept, no image.
 - If every ticked source is resting, your favorites fill in, even if they aren't ticked.
 
 ## Install
@@ -257,6 +258,7 @@ The ruleset for `main` requires a pull request and the status checks `gate` (fro
 | Photo sources (Unsplash, Pexels, Wallhaven, Bing + Commons, favorites) and cropping | `crates/core/src/source/` |
 | HTTP, downloads, rate-limit detection | `crates/core/src/net.rs` |
 | Cache rules: keep current + next, cap, never touch other files | `crates/core/src/store.rs` |
+| Fingerprints of recent photos, to pass over look-alikes | `crates/core/src/similar.rs` |
 | Rotation worker: schedule, prefetch, source mixing, queues, fallback, favorites | `crates/core/src/service.rs` |
 | Wallpaper setters: `IDesktopWallpaper` (Windows), `NSWorkspace` (macOS), `gsettings` (GNOME) | `crates/core/src/wallpaper/` |
 | Tray, popover window, commands | `app/src/main.rs`, `ui/` |

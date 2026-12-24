@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::similar::Recent;
 use crate::source::{Candidate, SourceId};
 use crate::wallpaper::{Display, Layout};
 
@@ -148,6 +149,9 @@ pub struct State {
     /// Photos never to show again, oldest first, at most [`HIDDEN_LIMIT`].
     /// Add to it with [`State::hide`].
     pub hidden: Vec<HiddenPhoto>,
+    /// What the last photos looked like, to skip a new one that looks the
+    /// same. Fingerprints only, no images.
+    pub recent: Recent,
     /// The saved state was lost (`state.json` couldn't be read or parsed),
     /// so nothing says which cached image the desktop shows. Cleanup deletes
     /// nothing until a newly fetched photo is on screen. Saved, so a restart
@@ -651,6 +655,7 @@ mod tests {
         assert_eq!(state.queue[&SourceId::Wallhaven][0].id, "q1");
         assert_eq!((state.last_rotated, state.pexels_pages), (7, Some(3)));
         assert!(state.hidden.is_empty());
+        assert!(state.recent.is_empty(), "saved before #108");
 
         // And it keeps a hidden photo from then on.
         state.hide(HiddenPhoto {
@@ -659,6 +664,40 @@ mod tests {
         });
         state.save(&path).unwrap();
         assert_eq!(State::load(&path), state);
+    }
+
+    /// Whatever is where the fingerprints should be, the rest is read as if
+    /// they weren't there (#108).
+    #[test]
+    fn a_damaged_list_of_recent_photos_costs_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut state = State {
+            current: one(dir.path(), "cur", 1),
+            last_rotated: 42,
+            pexels_pages: Some(3),
+            ..State::default()
+        };
+        state.hide(HiddenPhoto {
+            source: SourceId::Favorites,
+            id: "fav-a.jpg".into(),
+        });
+        state.save(&path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        let empty = r#""recent": """#;
+        assert!(saved.contains(empty), "{saved}");
+        for damage in [
+            "null",
+            "7",
+            "[1, 2]",
+            r#"{"a": 1}"#,
+            r#""?""#,
+            r#""\u0000 \u00e9\ud83d\ude00 not a list of fingerprints at all""#,
+        ] {
+            let text = saved.replace(empty, &format!(r#""recent": {damage}"#));
+            fs::write(&path, text).unwrap();
+            assert_eq!(State::load(&path), state, "{damage}");
+        }
     }
 
     #[test]
