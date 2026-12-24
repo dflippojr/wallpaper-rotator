@@ -173,10 +173,11 @@ pub struct State {
     /// What the last photos looked like, to skip a new one that looks the
     /// same. Fingerprints only, no images.
     pub recent: Recent,
-    /// The saved state was lost (`state.json` couldn't be read or parsed),
-    /// so nothing says which cached image the desktop shows. Cleanup deletes
-    /// nothing until a newly fetched photo is on screen. Saved, so a restart
-    /// before then keeps the cache too.
+    /// Nothing says for certain which cached image the desktop shows: the
+    /// saved state was lost (`state.json` couldn't be read or parsed), or the
+    /// app stopped while it was placing `current`. Cleanup deletes nothing
+    /// until a wallpaper is placed. Saved, so a restart before then keeps the
+    /// cache too.
     #[serde(skip_serializing_if = "is_false")]
     pub keep_cache: bool,
 }

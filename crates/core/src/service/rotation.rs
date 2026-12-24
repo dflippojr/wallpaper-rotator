@@ -76,19 +76,46 @@ impl Service {
                 set
             }
         };
-        if let Err(e) = (self.hooks.apply)(&next.layout()) {
+        if let Err(e) = self.place(next.clone(), displays) {
             self.state.next = Some(next);
             return Err(e);
         }
         for photo in &next.photos {
             self.used(photo);
         }
-        self.state.current = Some(next);
-        self.state.placed_for = displays;
         self.state.last_rotated = self.now();
-        self.state.keep_cache = false;
         self.save_state();
         self.cleanup();
+        Ok(())
+    }
+
+    /// Puts `set` on the desktop and makes it the current one, which is left
+    /// to the caller to save.
+    ///
+    /// The app can die at any point, and the next start has to know which
+    /// files the desktop may be showing. So the state names the new ones
+    /// before the desktop gets them, and `keep_cache` protects the old ones
+    /// until the wallpaper is placed. If the state can't be saved, the
+    /// wallpaper stays as it is.
+    pub(super) fn place(&mut self, set: Set, displays: Vec<Display>) -> Result<()> {
+        let layout = set.layout();
+        if self.state.current.as_ref() == Some(&set) && self.save_error.is_none() {
+            (self.hooks.apply)(&layout)?;
+        } else {
+            let current = self.state.current.replace(set);
+            let placed_for = std::mem::take(&mut self.state.placed_for);
+            let keep_cache = std::mem::replace(&mut self.state.keep_cache, true);
+            let saved = self.state.save(&self.paths.state_file);
+            if let Err(e) = saved.and_then(|()| (self.hooks.apply)(&layout)) {
+                self.state.current = current;
+                self.state.placed_for = placed_for;
+                self.state.keep_cache = keep_cache;
+                self.save_state();
+                return Err(e);
+            }
+        }
+        self.state.placed_for = displays;
+        self.state.keep_cache = false;
         Ok(())
     }
 
@@ -166,10 +193,9 @@ impl Service {
         let mut set = current;
         set.photos[index] = photo;
         let set = self.restitch(set, &displays)?;
-        (self.hooks.apply)(&set.layout())?;
-        self.used(&set.photos[index]);
-        self.state.current = Some(set);
-        self.state.placed_for = displays;
+        let shown = set.photos[index].clone();
+        self.place(set, displays)?;
+        self.used(&shown);
         self.save_state();
         self.cleanup();
         Ok(())

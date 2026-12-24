@@ -213,7 +213,7 @@ impl Service {
             env_keys,
             on_fallback_defaults: broken.is_some(),
         };
-        if service.state.keep_cache {
+        if service.state.keep_cache && service.state.current.is_none() {
             service.log(
                 "the saved state was lost, so cached images are kept until a new photo is on screen",
             );
@@ -488,18 +488,12 @@ impl Service {
             return;
         }
         self.log(&format!("displays changed: {} connected", live.len()));
-        let placed = (|| -> Result<Set> {
-            let set = match current.spanned {
-                Some(_) => self.stitch(current, &live)?,
-                None => current,
-            };
-            (self.hooks.apply)(&set.layout())?;
-            Ok(set)
-        })();
-        match placed {
-            Ok(set) => {
-                self.state.current = Some(set);
-                self.state.placed_for = live;
+        let set = match current.spanned {
+            Some(_) => self.stitch(current, &live),
+            None => Ok(current),
+        };
+        match set.and_then(|set| self.place(set, live)) {
+            Ok(()) => {
                 if self.placing_error.is_some() && self.placing_error == self.error {
                     self.error = None;
                 }
