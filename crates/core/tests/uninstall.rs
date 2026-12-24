@@ -177,7 +177,7 @@ fn the_folders_the_xdg_variables_name_are_listed() {
         s.listed(&["--purge"]),
         [cache.clone(), config.clone(), data.clone()]
     );
-    assert_eq!(s.listed(&[]), [cache.clone()]);
+    assert_eq!(s.listed(&[]), std::slice::from_ref(cache));
 
     s.uninstalls_only(&[], &[CACHED]);
     s.uninstalls_only(&["--purge"], &[SETTINGS]);
