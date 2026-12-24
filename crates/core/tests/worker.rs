@@ -4,12 +4,12 @@
 
 mod common;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use common::stub_api::{self, picture, Reply, Route};
@@ -886,6 +886,72 @@ fn a_rotation_that_fails_leaves_no_files_behind() {
         assert!(w.run(Command::Next(None)).error.is_some());
         assert_eq!(unknown_files(&w), Vec::<PathBuf>::new());
     }
+}
+
+/// The same for the photos fetched ahead, one for each of three displays: the
+/// service has photos for some of them only.
+#[test]
+fn a_prefetch_that_fails_leaves_no_files_behind() {
+    let screens = [("1", 0, 300), ("2", 300, 200), ("3", 500, 100)];
+    let screens = screens.map(|(id, x, width)| Display {
+        x,
+        ..screen(id, width, 90)
+    });
+    let config = Config {
+        per_display: true,
+        ..config(&[SourceId::Pexels])
+    };
+    let mut w = World::new(config, screens.to_vec());
+    // How many more photos of each width there are.
+    let left = Arc::new(Mutex::new(HashMap::from([
+        ("300", 9),
+        ("200", 9),
+        ("100", 1),
+    ])));
+    w.api.answer(Box::new({
+        let (left, mut n) = (left.clone(), 0);
+        move |request| {
+            if request.route == Route::PexelsCurated {
+                let photos: Vec<_> = (0..9)
+                    .map(|_| {
+                        n += 1;
+                        let original = format!("https://images.pexels.com/photos/{n}/a.jpeg");
+                        serde_json::json!({
+                            "id": n, "width": 5184, "height": 3456, "url": "",
+                            "photographer": "Ann", "photographer_url": "",
+                            "src": {"original": original, "medium": ""},
+                        })
+                    })
+                    .collect();
+                let page = serde_json::json!({ "photos": photos });
+                return Some(Reply::Json(page.to_string()));
+            }
+            let mut left = left.lock().unwrap();
+            let left = left.get_mut(request.param("w")?)?;
+            *left -= 1;
+            (*left < 0).then_some(Reply::Status(500))
+        }
+    }));
+    let later = |w: &World| w.clock_ahead.fetch_add(16 * 60, Ordering::SeqCst);
+
+    // The first two displays' next photos come, the third's doesn't.
+    assert_eq!(w.run(Command::Next(None)).current.len(), 3);
+    assert_eq!(unknown_files(&w), Vec::<PathBuf>::new());
+
+    // All three; then two are used and only one of them can be replaced.
+    left.lock().unwrap().insert("100", 1);
+    later(&w);
+    w.run(Command::Tick);
+    assert_eq!(w.state().next.unwrap().photos.len(), 3);
+    *left.lock().unwrap() = HashMap::from([("300", 0), ("200", 0), ("100", 0)]);
+    w.run(Command::Next(Some(0)));
+    w.run(Command::Next(Some(1)));
+    left.lock().unwrap().insert("300", 1);
+    later(&w);
+    w.run(Command::Tick);
+    let next = w.state().next.unwrap();
+    assert_eq!(next.photos.len(), 2, "the third's and the new first");
+    assert_eq!(unknown_files(&w), Vec::<PathBuf>::new());
 }
 
 /// Found by the rough months (#109): the app dies after the system took the
