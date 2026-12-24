@@ -1912,9 +1912,11 @@ fn a_save_that_fails_part_way_leaves_nothing_and_the_next_one_is_whole() {
     let photo = fs::read(&cached).unwrap();
     assert!(photo.len() > 100_000, "must not fit under the limit");
 
+    // In a coverage run the child writes a profile too, which the limit cuts
+    // off: keep it away from the ones that get merged.
     run_limited(
         NAME,
-        "trap '' XFSZ; ulimit -f 40",
+        "export LLVM_PROFILE_FILE=$ROTATOR_LIMITED_HOME/cut.profraw; trap '' XFSZ; ulimit -f 40",
         w.paths.config_file.parent().unwrap(),
     );
 
@@ -1932,6 +1934,50 @@ fn a_save_that_fails_part_way_leaves_nothing_and_the_next_one_is_whole() {
     assert!(snap.notice.unwrap().starts_with("Saved to"));
     assert_eq!(fs::metadata(&saved).unwrap().modified().unwrap(), before);
     assert_eq!(fs::read(&saved).unwrap(), photo);
+}
+
+/// The class of bug behind #113: a file written straight to its final name is
+/// left cut off when the write stops part-way. The app writes to a temporary
+/// file, called `part` or `tmp`, and renames it.
+#[test]
+fn files_are_never_written_under_their_final_name() {
+    // Developer tools and a test helper: none of them writes a user's file.
+    const NOT_THE_APP: [&str; 3] = ["probe.rs", "live_sources.rs", "test_support.rs"];
+    let core = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut folders = vec![core.join("src"), core.join("../../app/src")];
+    let mut writes = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            if !name.ends_with(".rs") || NOT_THE_APP.contains(&name) {
+                continue;
+            }
+            let source = fs::read_to_string(&path).unwrap();
+            let app = source.lines().take_while(|l| !l.ends_with("mod tests {"));
+            for (n, line) in app.enumerate() {
+                let at = format!("{}:{}: {}", path.display(), n + 1, line.trim());
+                assert!(!line.contains("fs::copy("), "{at}");
+                for call in ["File::create(", "fs::write("] {
+                    if let Some((_, target)) = line.split_once(call) {
+                        assert!(
+                            target.starts_with("&part)") || target.starts_with("&tmp,"),
+                            "{at}"
+                        );
+                        writes += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        writes >= 4,
+        "found only {writes} writes: is the scan broken?"
+    );
 }
 
 /// `img` as a JPEG whose EXIF data says to show it turned as `orientation`

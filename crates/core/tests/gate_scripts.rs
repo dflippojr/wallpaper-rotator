@@ -36,8 +36,6 @@ impl GateTree {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../scripts")
             .join(wrapper);
-        // A fixture, not a user's photo.
-        #[allow(clippy::disallowed_methods)]
         fs::copy(source, root.join("scripts").join(wrapper)).unwrap();
         write_mock_cargo(&root.join("bin"));
         Self { dir }

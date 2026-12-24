@@ -1,5 +1,0 @@
-# std::fs::copy writes straight to the final name, so a copy that fails
-# part-way leaves a cut-off file that looks finished (#113).
-disallowed-methods = [
-    { path = "std::fs::copy", reason = "a copy that fails part-way leaves a cut-off file: write to a temporary name and rename it" },
-]
