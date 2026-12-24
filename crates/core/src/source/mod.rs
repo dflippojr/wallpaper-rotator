@@ -850,7 +850,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_photo_without_an_orientation_or_with_1_keeps_its_pixels() {
+    fn a_photo_untagged_or_tagged_upright_keeps_its_pixels() {
         let dir = tempfile::tempdir().unwrap();
         let photo = RgbImage::from_fn(320, 180, |x, y| Rgb([x as u8, y as u8, 7]));
         let tagged = jpeg_with_orientation(&photo, 1);
