@@ -282,7 +282,7 @@ stop_app() {
 # ------------------------------------------------------------- uninstall --
 
 if [ "$UNINSTALL" = 1 ]; then
-  removed="" favorites="~/Pictures/Wallpaper Favorites"
+  removed="" favorites="$HOME/Pictures/Wallpaper Favorites"
   # remove PATH...: deletes what exists, noting it.
   remove() {
     local p
@@ -296,7 +296,7 @@ if [ "$UNINSTALL" = 1 ]; then
   # `keep` list names inside it.
   keep=()
   remove_own() {
-    local p=$1 k real_p real_k inside=0
+    local p=$1 k child real_p real_k inside=0
     if [ -d "$p" ] && [ ! -L "$p" ]; then
       # By name, and by where they really are if either goes through a link.
       real_p=$(cd -P -- "$p" 2>/dev/null && pwd -P) || real_p=$p
@@ -311,8 +311,8 @@ if [ "$UNINSTALL" = 1 ]; then
       for k in "${keep[@]}"; do [ "$k" != "$p" ] || return 0; done
     fi
     if [ "$inside" = 0 ]; then remove "$p"; return 0; fi
-    for k in "$p"/* "$p"/.[!.]* "$p"/..?*; do
-      if [ -e "$k" ]; then remove_own "$k"; fi
+    for child in "$p"/* "$p"/.[!.]* "$p"/..?*; do
+      if [ -e "$child" ]; then remove_own "$child"; fi
     done
   }
   progress 10 "Stopping $APP_NAME"
@@ -364,11 +364,17 @@ if [ "$UNINSTALL" = 1 ]; then
     # a Pictures folder the app keeps them with its data.
     never=("$data/Wallpaper Favorites")
     if [ -d "$data/Wallpaper Favorites" ]; then favorites="$data/Wallpaper Favorites"; fi
+    # Take only a path in plain quotes. The app writes a rare one (with both
+    # kinds of quote, say) with escapes: then delete nothing it might be in.
     if [ -f "$config/config.toml" ]; then
-      set_favorites=$(sed -n -e 's/^[[:space:]]*favorites_dir[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
-        -e "s/^[[:space:]]*favorites_dir[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" "$config/config.toml") \
-        || die "couldn't read $config/config.toml, which may say where your favorites are, so the app's own folders were left alone"
-      case "$set_favorites" in /*) never+=("$set_favorites") favorites=$set_favorites ;; esac
+      set_favorites=$(sed -n -e '/^[[:space:]]*["'"'"']\{0,1\}favorites_dir/!d' \
+        -e 's/^[^=]*=[[:space:]]*"\([^"\]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p;t' \
+        -e "s/^[^=]*=[[:space:]]*'\([^']*\)'[[:space:]]*\(#.*\)\{0,1\}\$/\1/p;t" \
+        -e 's/.*/unreadable/p' "$config/config.toml") || set_favorites=unreadable
+      case "$set_favorites" in
+        unreadable) die "can't tell from $config/config.toml where your favorites are, so the app's cache and settings folders were left alone; delete them yourself" ;;
+        /*) never+=("$set_favorites") favorites=$set_favorites ;;
+      esac
     fi
     progress 80 "Removing its cache"
     keep=("${never[@]}" "$config" "$data")
