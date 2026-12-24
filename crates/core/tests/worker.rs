@@ -1193,25 +1193,24 @@ fn a_cap_smaller_than_two_sets_does_not_refetch_every_tick() {
     );
 }
 
-/// #118: with one favorite the prefetched photo is the one on screen. It is
-/// one file, so it counts once and there is nothing to delete.
+/// 11 MB per photo: one set fits under a 20 MB cap, two don't.
+const HEAVY: usize = 11 * 1024 * 1024;
+
+/// #118: when a source has a single photo, the prefetched photo is the one on
+/// screen. It is one file, so it counts once and there is nothing to delete.
 #[test]
 fn cleanup_never_deletes_a_current_file_the_prefetch_shares() {
-    let (wp, hp) = (700, 500); // about 0.6 MB as a JPEG
     let mut w = World::new(
         Config {
-            cache_cap_mb: 1,
-            ..config(&[SourceId::Favorites])
+            cache_cap_mb: 20,
+            ..config(&[SourceId::Pexels])
         },
-        vec![screen("1", wp, hp)],
+        vec![screen("1", 160, 90)],
     );
-    fs::create_dir_all(w.favorites_dir()).unwrap();
-    noise(&w.favorites_dir().join("only.png"), wp, hp, 7);
+    w.api.pad_images(HEAVY);
     w.run(Command::Next(None));
     let state = w.state();
     let current = state.current.unwrap();
-    let size = fs::metadata(w.favorites_dir().join("only.png")).unwrap();
-    assert!(size.len() > 1024 * 1024 / 2, "two of these don't fit");
     assert!(
         current.photos[0].file.exists(),
         "cleanup deleted the photo on screen"
@@ -1219,9 +1218,6 @@ fn cleanup_never_deletes_a_current_file_the_prefetch_shares() {
     assert_eq!(state.next, Some(current));
     assert!(!log_text(&w.paths).contains("cleanup removed"));
 }
-
-/// 11 MB per photo: one set fits under a 20 MB cap, two don't.
-const HEAVY: usize = 11 * 1024 * 1024;
 
 #[test]
 fn a_cap_smaller_than_two_sets_fetches_on_demand_until_it_is_raised() {
