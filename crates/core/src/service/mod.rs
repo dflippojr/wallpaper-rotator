@@ -213,7 +213,7 @@ impl Service {
             env_keys,
             on_fallback_defaults: broken.is_some(),
         };
-        if service.state.keep_cache && service.state.current.is_none() {
+        if service.state.keep_cache {
             service.log(
                 "the saved state was lost, so cached images are kept until a new photo is on screen",
             );

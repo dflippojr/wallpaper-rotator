@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -174,11 +174,15 @@ pub struct State {
     /// What the last photos looked like, to skip a new one that looks the
     /// same. Fingerprints only, no images.
     pub recent: Recent,
-    /// Nothing says for certain which cached image the desktop shows: the
-    /// saved state was lost (`state.json` couldn't be read or parsed), or the
-    /// app stopped while it was placing `current`. Cleanup deletes nothing
-    /// until a wallpaper is placed. Saved, so a restart before then keeps the
-    /// cache too.
+    /// Files the desktop may still show instead of `current`, because it isn't
+    /// known whether `current` was placed: the app stopped while it did that.
+    /// Cleanup keeps them until a wallpaper is placed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub maybe_shown: Vec<PathBuf>,
+    /// The saved state was lost (`state.json` couldn't be read or parsed),
+    /// so nothing says which cached image the desktop shows. Cleanup deletes
+    /// nothing until a newly fetched photo is on screen. Saved, so a restart
+    /// before then keeps the cache too.
     #[serde(skip_serializing_if = "is_false")]
     pub keep_cache: bool,
 }
@@ -385,7 +389,8 @@ pub struct CleanupReport {
     pub dropped_next: bool,
 }
 
-/// Deletes every image except the current and prefetched sets, then drops
+/// Deletes every image except the current and prefetched sets (and
+/// [`State::maybe_shown`]), then drops
 /// the prefetched set too if the cache is still over `cap_bytes`. No file of
 /// the current set is ever deleted. Deletes nothing while the state says
 /// `keep_cache`.
@@ -399,6 +404,7 @@ pub fn cleanup(images_dir: &Path, state: &mut State, cap_bytes: u64) -> Result<C
         .flatten()
         .flat_map(Set::files)
         .map(Path::to_path_buf)
+        .chain(state.maybe_shown.iter().cloned())
         .collect();
 
     let entries = match fs::read_dir(images_dir) {
@@ -423,14 +429,15 @@ pub fn cleanup(images_dir: &Path, state: &mut State, cap_bytes: u64) -> Result<C
     // A small source repeats photos, so both sets can use one file: it counts
     // once, and it stays as long as the current set needs it.
     let size = |file: &Path| fs::metadata(file).map_or(0, |m| m.len());
-    let files_of = |set: &Option<Set>| -> HashSet<PathBuf> {
+    let files_of = |set: &Option<Set>| -> BTreeSet<PathBuf> {
         let files = set.iter().flat_map(Set::files);
         files.map(Path::to_path_buf).collect()
     };
-    let current = files_of(&state.current);
+    let mut current = files_of(&state.current);
+    current.extend(state.maybe_shown.iter().cloned());
     let mut only_next = files_of(&state.next);
     only_next.retain(|file| !current.contains(file));
-    let total = |files: &HashSet<PathBuf>| files.iter().map(|f| size(f)).sum::<u64>();
+    let total = |files: &BTreeSet<PathBuf>| files.iter().map(|f| size(f)).sum::<u64>();
     let freed = total(&only_next);
     if freed > 0 && total(&current) + freed > cap_bytes {
         state.next = None;

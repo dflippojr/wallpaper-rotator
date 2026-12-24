@@ -1,7 +1,7 @@
 //! Rotation and prefetch: fetching a set of photos, placing them on the
 //! displays, and stitching one image across them on GNOME.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 
@@ -94,7 +94,7 @@ impl Service {
     ///
     /// The app can die at any point, and the next start has to know which
     /// files the desktop may be showing. So the state names the new ones
-    /// before the desktop gets them, and `keep_cache` protects the old ones
+    /// before the desktop gets them, and keeps the old ones in `maybe_shown`
     /// until the wallpaper is placed. If the state can't be saved, the
     /// wallpaper stays as it is.
     pub(super) fn place(&mut self, set: Set, displays: Vec<Display>) -> Result<()> {
@@ -102,19 +102,22 @@ impl Service {
         if self.state.current.as_ref() == Some(&set) && self.save_error.is_none() {
             (self.hooks.apply)(&layout)?;
         } else {
-            let current = self.state.current.replace(set);
+            let maybe_shown = self.state.maybe_shown.clone();
             let placed_for = std::mem::take(&mut self.state.placed_for);
-            let keep_cache = std::mem::replace(&mut self.state.keep_cache, true);
+            let current = self.state.current.replace(set);
+            let files = current.iter().flat_map(Set::files).map(Path::to_path_buf);
+            self.state.maybe_shown.extend(files);
             let saved = self.state.save(&self.paths.state_file);
             if let Err(e) = saved.and_then(|()| (self.hooks.apply)(&layout)) {
                 self.state.current = current;
                 self.state.placed_for = placed_for;
-                self.state.keep_cache = keep_cache;
+                self.state.maybe_shown = maybe_shown;
                 self.save_state();
                 return Err(e);
             }
         }
         self.state.placed_for = displays;
+        self.state.maybe_shown.clear();
         self.state.keep_cache = false;
         Ok(())
     }
