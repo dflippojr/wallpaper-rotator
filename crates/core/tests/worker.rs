@@ -6,18 +6,20 @@ mod common;
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use common::stub_api::{picture, Route};
+use common::stub_api::{self, picture, Reply, Route};
 use common::{config, screen, World, PEXELS_KEY, UNSPLASH_KEY};
 use image::{Rgb, RgbImage};
 use rotator_core::config::Config;
 use rotator_core::paths::Paths;
 use rotator_core::service::{Command, Hooks, Service, Settings};
 use rotator_core::source::SourceId;
+use rotator_core::store::{watch_disk, DiskOp, Set};
 use rotator_core::wallpaper::{Display, Layout};
 
 /// The topic ID `unsplash/topic.json` gives for "wallpapers".
@@ -770,6 +772,164 @@ fn waits_from_the_future_are_not_longer_than_usual() {
         assert_eq!(w.run(Command::Next(None)).error, None);
         assert!(w.api.to(Route::PexelsCurated).len() > asked, "20 minutes");
     }
+}
+
+/// The app dies: unwinds out of the worker without running anything else.
+fn die() -> ! {
+    std::panic::resume_unwind(Box::new("the app died"))
+}
+
+fn layout_files(layout: &Layout) -> Vec<PathBuf> {
+    match layout {
+        Layout::Same(file) | Layout::Spanned(file) => vec![file.clone()],
+        Layout::Each(files) => files.iter().map(|(_, file)| file.clone()).collect(),
+    }
+}
+
+/// Files in the image cache that the saved state doesn't name.
+fn unknown_files(w: &World) -> Vec<PathBuf> {
+    let state = w.state();
+    let known: Vec<&Path> = [&state.current, &state.next]
+        .into_iter()
+        .flatten()
+        .flat_map(Set::files)
+        .collect();
+    let mut files = w.cached_files();
+    files.retain(|f| !known.contains(&f.as_path()));
+    files
+}
+
+/// Found by the rough months (#109): a server that closes the connection
+/// early without having said how long the photo is.
+#[test]
+fn a_photo_that_was_cut_off_is_not_shown() {
+    let mut w = World::new(config(&[SourceId::Pexels]), vec![screen("1", 160, 90)]);
+    w.add_favorites(&["whole.png"]);
+    w.api.answer(Box::new(|request| {
+        (request.route == Route::Image).then(|| {
+            let body = stub_api::jpeg(&stub_api::picture(1, 160, 90));
+            let sent = body.len() / 2;
+            Reply::Cut {
+                body,
+                sent,
+                length: false,
+            }
+        })
+    }));
+    let snap = w.run(Command::Next(None));
+    assert_eq!(snap.current[0].id, "fav-whole.png");
+}
+
+/// Found by the rough months (#109).
+#[test]
+fn a_state_the_full_disk_refused_is_saved_once_there_is_room() {
+    let mut w = World::new(config(&[SourceId::Pexels]), vec![screen("1", 160, 90)]);
+    w.run(Command::Next(None));
+    watch_disk(Some(Box::new(|op, _| match op {
+        DiskOp::Write(_) => Err(std::io::ErrorKind::StorageFull.into()),
+        _ => Ok(usize::MAX),
+    })));
+    let id = w.svc.snapshot().current[0].id.clone();
+    let snap = w.run(Command::Hide { index: 0, id });
+    assert_eq!((snap.hidden_count, w.state().hidden.len()), (1, 0));
+    assert!(snap.error.is_some());
+    watch_disk(None);
+    w.run(Command::Tick);
+    assert_eq!(w.state().hidden.len(), 1, "a minute later");
+}
+
+/// Found by the rough months (#109): the wallpaper call fails while the
+/// screens change.
+#[test]
+fn a_rotation_that_fails_leaves_no_files_behind() {
+    let mut w = World::new(config(&[SourceId::Pexels]), vec![screen("1", 160, 90)]);
+    w.run(Command::Next(None));
+    w.apply_fails.store(true, Ordering::SeqCst);
+    for width in [170, 180, 190] {
+        *w.screens.lock().unwrap() = vec![screen("1", width, 90)];
+        assert!(w.run(Command::Next(None)).error.is_some());
+        assert_eq!(unknown_files(&w), Vec::<PathBuf>::new());
+    }
+}
+
+/// Found by the rough months (#109): the app dies after the system took the
+/// wallpaper and before that is saved.
+#[test]
+fn a_crash_after_the_wallpaper_changed_keeps_its_file() {
+    for (per_display, only) in [(false, None), (true, None), (true, Some(0))] {
+        let config = Config {
+            per_display,
+            ..config(&[SourceId::Pexels])
+        };
+        let mut w = World::new(config, vec![at("1", 0), at("2", 160)]);
+        w.run(Command::Next(None));
+        // The prefetched photo, which the saved state knows, doesn't fit now.
+        for screen in w.screens.lock().unwrap().iter_mut() {
+            screen.height += 10;
+        }
+        let changes = w.applied().len() + 1;
+        let applied = w.applied_so_far();
+        watch_disk(Some(Box::new(move |_, _| {
+            if applied.lock().unwrap().len() >= changes {
+                die();
+            }
+            Ok(usize::MAX)
+        })));
+        let died = catch_unwind(AssertUnwindSafe(|| w.run(Command::Next(only))));
+        watch_disk(None);
+        assert!(died.is_err());
+        let shown = w.applied().pop().unwrap();
+
+        let mut w = w.restart();
+        // The worst case: the wallpaper can't be set again either.
+        w.apply_fails.store(true, Ordering::SeqCst);
+        w.svc.start();
+        for file in layout_files(&shown) {
+            assert!(file.exists(), "{} is on screen", file.display());
+        }
+        // Once it can, the files of before the crash go.
+        w.apply_fails.store(false, Ordering::SeqCst);
+        w.run(Command::Tick);
+        assert_eq!(w.applied().len(), 1);
+        assert_eq!(unknown_files(&w), Vec::<PathBuf>::new());
+    }
+}
+
+/// Found by the rough months (#109): a crash leaves the temporary file of a
+/// write behind, one for each crash. The settings' ones hold the keys.
+#[test]
+fn old_temporary_files_are_deleted_at_startup() {
+    let mut w = World::new(config(&[SourceId::Favorites]), vec![screen("1", 160, 90)]);
+    w.add_favorites(&["a.png"]);
+    let next_to = |path: &Path, more: &str| {
+        let name = path.file_name().unwrap().to_string_lossy();
+        path.with_file_name(format!("{name}{more}"))
+    };
+    let (state, config) = (w.paths.state_file.clone(), w.paths.config_file.clone());
+    let part = w.favorites_dir().join(".wallpaper-rotator-12.part");
+    let old = [
+        next_to(&state, ".12.0.tmp"),
+        next_to(&config, ".12.3.tmp"),
+        part,
+    ];
+    let kept = [
+        next_to(&state, ".13.0.tmp"), // being written now
+        next_to(&state, ".tmp"),
+        next_to(&config, ".old.tmp"),
+        state.with_file_name("notes.12.0.tmp"),
+        w.favorites_dir().join("mine.part"),
+    ];
+    let hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    for file in old.iter().chain(&kept) {
+        fs::write(file, "x").unwrap();
+        if *file != kept[0] {
+            let file = fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(hours_ago).unwrap();
+        }
+    }
+    w.svc.start();
+    assert_eq!(old.map(|f| f.exists()), [false; 3]);
+    assert_eq!(kept.map(|f| f.exists()), [true; 5]);
 }
 
 #[test]

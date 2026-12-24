@@ -544,6 +544,26 @@ mod tests {
         }
     }
 
+    /// Found by the rough months (#109): a rename can reach the disk before
+    /// what is in the file, and then a power cut leaves an empty one.
+    #[test]
+    fn a_file_is_safe_on_the_disk_before_it_replaces_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, ops) = std::sync::mpsc::channel();
+        watch_disk(Some(Box::new(move |op, _| {
+            let op = match op {
+                DiskOp::Sync => "sync",
+                DiskOp::Rename(_) => "rename",
+                _ => return Ok(usize::MAX),
+            };
+            tx.send(op).unwrap();
+            Ok(usize::MAX)
+        })));
+        write_atomic(&dir.path().join("state.json"), b"{}").unwrap();
+        watch_disk(None);
+        assert_eq!(ops.iter().collect::<Vec<_>>(), ["sync", "rename"]);
+    }
+
     #[test]
     fn missing_images_dir_is_fine() {
         let dir = tempfile::tempdir().unwrap();
