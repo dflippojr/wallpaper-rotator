@@ -178,6 +178,9 @@ impl Service {
     }
 
     fn build(paths: Paths, hooks: Hooks, http: Http, env_keys: bool) -> Result<Self> {
+        // A file from an older version, or one the user made. A save would do
+        // this too, but there may never be one.
+        let limited = store::limit_to_current_user(&paths.config_file);
         // A broken file is logged and left for the user to fix: Save and Pause
         // keep failing on it, so nothing writes these defaults over it.
         let (config, broken) = match Config::load_or_create(&paths.config_file) {
@@ -217,6 +220,11 @@ impl Service {
             service.log(
                 "the saved state was lost, so cached images are kept until a new photo is on screen",
             );
+        }
+        if let Err(e) = limited {
+            service.log(&format!(
+                "could not limit the settings to the current user: {e}"
+            ));
         }
         if let Some(e) = broken {
             service.log(&format!("error: {e:#}; using the default settings"));
