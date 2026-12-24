@@ -391,6 +391,145 @@ fn display_hotplug_re_places_the_current_photos() {
     assert_eq!(w.applied().len(), 2);
 }
 
+fn at(id: &str, x: i32) -> Display {
+    Display {
+        x,
+        ..screen(id, 160, 90)
+    }
+}
+
+/// Two displays with a favorite each.
+fn a_favorite_on_each_of_two_displays() -> World {
+    let mut w = World::new(
+        Config {
+            per_display: true,
+            ..config(&[SourceId::Favorites])
+        },
+        vec![at("1", 0), at("2", 160)],
+    );
+    w.add_favorites(&["a.png", "b.png", "c.png", "d.png"]);
+    assert_eq!(w.run(Command::Next(None)).error, None);
+    w
+}
+
+/// #111: what counts is the displays the wallpaper was placed for, not the
+/// ones this run of the app has seen.
+#[test]
+fn a_display_unplugged_while_the_app_was_closed_is_noticed_at_startup() {
+    let w = a_favorite_on_each_of_two_displays();
+    *w.screens.lock().unwrap() = vec![at("1", 0)];
+    let mut w = w.restart();
+    for _ in 0..3 {
+        w.run(Command::Tick);
+    }
+    let applied = w.applied();
+    assert_eq!(applied.len(), 1, "placed again once for the one display");
+    assert_eq!(applied[0], w.state().current.unwrap().layout());
+    assert_eq!(w.cached_files(), kept(&w));
+}
+
+#[test]
+fn a_failed_next_does_not_hide_a_display_change() {
+    let mut w = World::new(
+        Config {
+            per_display: true,
+            ..config(&[SourceId::Pexels])
+        },
+        vec![at("1", 0), at("2", 160)],
+    );
+    w.run(Command::Next(None));
+    let before = w.applied().len();
+    w.screens.lock().unwrap().push(at("3", 320));
+    for route in [Route::PexelsCurated, Route::PexelsSearch, Route::Image] {
+        w.api.status(route, 500);
+    }
+    assert!(w.run(Command::Next(None)).error.is_some());
+    for _ in 0..3 {
+        w.run(Command::Tick);
+    }
+    assert_eq!(w.applied().len(), before + 1, "the third display, once");
+}
+
+/// Whatever their scale, and in whatever order the system lists them.
+#[test]
+fn starting_with_the_same_displays_places_nothing() {
+    for scale in [
+        1.0,
+        1.25,
+        4.0 / 3.0,
+        1.7518248558044434,
+        2.0 / 3.0,
+        0.1 + 0.2,
+    ] {
+        let mut w = a_favorite_on_each_of_two_displays();
+        for display in w.screens.lock().unwrap().iter_mut() {
+            display.scale = scale;
+            display.layout_scale = Some(1.0 / scale);
+        }
+        w.run(Command::Tick);
+        w.screens.lock().unwrap().reverse();
+        let mut w = w.restart();
+        for _ in 0..3 {
+            w.run(Command::Tick);
+        }
+        assert!(w.applied().is_empty(), "scale {scale}: {:?}", w.applied());
+    }
+}
+
+#[test]
+fn a_placement_that_failed_is_tried_again_on_the_next_tick() {
+    let mut w = a_favorite_on_each_of_two_displays();
+    let before = w.applied().len();
+    let shown = w.state().current.unwrap();
+    w.screens.lock().unwrap().pop();
+    w.apply_fails.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert!(w.run(Command::Tick).error.unwrap().contains("no display"));
+        assert_eq!(w.state().current.as_ref(), Some(&shown));
+        assert_eq!(w.cached_files(), kept(&w), "a failed try leaves no files");
+    }
+    // Displays that can't be listed are unknown, not gone.
+    w.apply_fails.store(false, Ordering::SeqCst);
+    let live = std::mem::take(&mut *w.screens.lock().unwrap());
+    w.run(Command::Tick);
+    assert_eq!(w.applied().len(), before);
+
+    *w.screens.lock().unwrap() = live;
+    let snap = w.run(Command::Tick);
+    assert_eq!(snap.error, None, "the error went with its cause");
+    assert_eq!(w.applied().len(), before + 1);
+    w.run(Command::Tick);
+    assert_eq!(w.applied().len(), before + 1);
+}
+
+/// A state file from 0.3.2 doesn't say what the wallpaper was placed for: it
+/// is placed once, and nothing else in the file is lost.
+#[test]
+fn a_state_file_without_the_displays_places_the_photos_once() {
+    let mut w = World::new(config(&[SourceId::Unsplash]), vec![screen("1", 160, 90)]);
+    w.run(Command::Next(None));
+    hide(&mut w, 0);
+    let before = w.state();
+    let file = w.paths.state_file.clone();
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    saved.as_object_mut().unwrap().remove("placed_for");
+    fs::write(&file, saved.to_string()).unwrap();
+
+    let mut w = w.restart();
+    w.run(Command::Tick);
+    w.run(Command::Tick);
+
+    assert_eq!(w.applied(), [before.current.as_ref().unwrap().layout()]);
+    let state = w.state();
+    assert_eq!(state.next, before.next);
+    assert_eq!(state.queue, before.queue);
+    assert_eq!((state.hidden.len(), state.hidden), (1, before.hidden));
+    let mut w = w.restart();
+    w.run(Command::Tick);
+    assert!(w.applied().is_empty(), "remembered from then on");
+}
+
 #[test]
 fn changing_sources_drops_the_prefetched_photo() {
     let mut w = World::new(config(&[SourceId::Unsplash]), vec![screen("1", 160, 90)]);
