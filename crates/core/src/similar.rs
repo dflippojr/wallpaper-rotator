@@ -106,11 +106,15 @@ impl Fingerprint {
         }
         let bytes: [u8; 19] = bytes.try_into().ok()?;
         let (brighter, rest) = bytes.split_first_chunk::<16>()?;
-        Some(Self {
+        let read = Self {
             brighter: u128::from_be_bytes(*brighter),
             shape: rest[0],
             tint: [rest[1], rest[2]],
-        })
+        };
+        // The last character has 4 bits to spare, which are always 0.
+        let mut written = String::with_capacity(TEXT_LEN);
+        read.write(&mut written);
+        (written.as_bytes() == text).then_some(read)
     }
 
     /// Whether a photo seen like this at some place is the same picture.
@@ -670,6 +674,10 @@ mod tests {
         let damaged = saved.replacen(|c: char| c.is_ascii_alphanumeric(), "?", 1);
         let read: Recent = serde_json::from_str(&damaged).unwrap();
         assert_eq!(read.0, recent.0[1..]);
+        // So does one whose spare bits are set: "_" is all ones.
+        let spare = format!("{}_\"", &saved[..saved.len() - 2]);
+        let read: Recent = serde_json::from_str(&spare).unwrap();
+        assert_eq!(read.0, recent.0[..RECENT_LIMIT - 1]);
         let cut = format!("{}\"", &saved[..saved.len() - 5]);
         let read: Recent = serde_json::from_str(&cut).unwrap();
         assert_eq!(read.0, recent.0[..RECENT_LIMIT - 1]);
