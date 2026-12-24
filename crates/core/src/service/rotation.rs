@@ -48,6 +48,9 @@ impl Service {
             Err(e) => {
                 self.last_failed_fetch = self.now();
                 self.fail(e);
+                // Photos it fetched can wait as the next ones; others go.
+                self.save_state();
+                self.cleanup();
             }
         }
         self.publish();
@@ -239,6 +242,7 @@ impl Service {
             if let Err(e) = self.top_up_next(&displays) {
                 self.last_failed_fetch = self.now();
                 self.log(&format!("prefetch failed: {e:#}"));
+                self.cleanup();
                 return;
             }
         }
@@ -262,6 +266,7 @@ impl Service {
             Err(e) => {
                 self.last_failed_fetch = self.now();
                 self.log(&format!("prefetch failed: {e:#}"));
+                self.cleanup();
             }
         }
     }
