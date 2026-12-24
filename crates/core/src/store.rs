@@ -232,6 +232,52 @@ fn set_or_photo<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Set>, D::Error
 /// file next to `path` (#92): two writes at once can't mix, and the last
 /// rename wins whole. The temporary file is deleted if the write fails.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = temporary_beside(path)?;
+    let written = fs::write(&tmp, bytes);
+    replace(path, &tmp, written)
+}
+
+/// [`write_atomic`] for a file that belongs to the current user only: on
+/// Unix the temporary file, and so the finished one, has mode 600 whatever
+/// `path` had before. If `path` is a link, the link is replaced by the new
+/// file, and the file it pointed to stays as it is.
+#[cfg(unix)]
+pub fn write_for_current_user(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let tmp = temporary_beside(path)?;
+    let written = create_for_current_user(&tmp).and_then(|mut file| file.write_all(bytes));
+    replace(path, &tmp, written)
+}
+
+/// Other systems have no file modes: the same as [`write_atomic`].
+#[cfg(not(unix))]
+pub fn write_for_current_user(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic(path, bytes)
+}
+
+/// Creates the file `tmp`, with mode 600 from the start. A crashed run whose
+/// process ID came round again can have left a file of this name. It is
+/// deleted first, since opening it would keep its mode, or follow it if it is
+/// a link.
+#[cfg(unix)]
+fn create_for_current_user(tmp: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    match fs::remove_file(tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp)
+}
+
+/// A temporary name next to `path` that no other write of this process uses.
+/// Creates the folder if it is missing.
+fn temporary_beside(path: &Path) -> Result<PathBuf> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
@@ -242,16 +288,20 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         std::process::id(),
         WRITES.fetch_add(1, Ordering::Relaxed)
     ));
-    let tmp = path.with_file_name(name);
-    let written = fs::write(&tmp, bytes)
+    Ok(path.with_file_name(name))
+}
+
+/// Renames `tmp` to `path` if it was `written`, and deletes it on any failure.
+fn replace(path: &Path, tmp: &Path, written: std::io::Result<()>) -> Result<()> {
+    let replaced = written
         .with_context(|| format!("could not write {}", tmp.display()))
         .and_then(|()| {
-            fs::rename(&tmp, path).with_context(|| format!("could not replace {}", path.display()))
+            fs::rename(tmp, path).with_context(|| format!("could not replace {}", path.display()))
         });
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
+    if replaced.is_err() {
+        let _ = fs::remove_file(tmp);
     }
-    written
+    replaced
 }
 
 /// Files this app writes into the images folder.
@@ -554,6 +604,86 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["config.toml"], "temporary file left behind");
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path).unwrap().permissions().mode();
+        format!("{:o}", mode & 0o777)
+    }
+
+    /// The mode is there while the file is still empty, also when a file or a
+    /// link of the same name was left behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_temporary_file_is_for_the_current_user_from_the_start() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("config.toml.1.0.tmp");
+        let other = dir.path().join("other");
+        fs::write(&other, b"other").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
+
+        for left in ["nothing", "a file", "a link"] {
+            let _ = fs::remove_file(&tmp);
+            match left {
+                "a file" => {
+                    fs::write(&tmp, b"left behind").unwrap();
+                    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                "a link" => symlink(&other, &tmp).unwrap(),
+                _ => {}
+            }
+            let file = create_for_current_user(&tmp).unwrap();
+            assert_eq!(file.metadata().unwrap().len(), 0, "{left}");
+            assert!(!tmp.is_symlink(), "{left}");
+            assert_eq!(mode(&tmp), "600", "{left}");
+            assert_eq!(fs::read(&other).unwrap(), b"other", "{left}");
+            assert_eq!(mode(&other), "644", "{left}");
+        }
+    }
+
+    /// Something at the temporary name that can't be deleted fails the write.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_at_the_temporary_name_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(create_for_current_user(dir.path()).is_err());
+        assert!(dir.path().is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_replaced_and_its_target_stays_as_it_is() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.toml");
+        fs::write(&target, b"paused = false\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let path = dir.path().join("config.toml");
+        symlink(&target, &path).unwrap();
+
+        write_for_current_user(&path, b"paused = true\n").unwrap();
+        assert!(!path.is_symlink());
+        assert_eq!(fs::read(&path).unwrap(), b"paused = true\n");
+        assert_eq!(mode(&path), "600");
+        assert_eq!(fs::read(&target).unwrap(), b"paused = false\n");
+        assert_eq!(mode(&target), "644");
+    }
+
+    /// The state has the mode any new file gets here.
+    #[cfg(unix)]
+    #[test]
+    fn the_state_keeps_the_default_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain");
+        fs::write(&plain, b"x").unwrap();
+        let path = dir.path().join("state.json");
+        State::default().save(&path).unwrap();
+        assert_eq!(mode(&path), mode(&plain));
     }
 
     #[test]
