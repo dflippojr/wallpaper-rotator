@@ -13,7 +13,7 @@ use crate::similar::Look;
 use crate::source::{unsplash, Candidate, Image, SourceId};
 use crate::store::{Set, Wallpaper};
 use crate::wallpaper::Display;
-use crate::{net, now, source};
+use crate::{net, source};
 
 /// How long a source rests after a rate limit, or after another error.
 const RATE_LIMIT_REST_SECS: u64 = 20 * 60;
@@ -117,7 +117,7 @@ impl Service {
     /// that gives no batches now counts as resting once its queue has nothing
     /// but `used` photos.
     fn source_order(&mut self, used: &HashSet<String>) -> Vec<SourceId> {
-        let now = now();
+        let now = self.now();
         let mut order: Vec<SourceId> = self
             .config
             .sources
@@ -136,7 +136,7 @@ impl Service {
     }
 
     fn rest(&mut self, source: SourceId, e: &anyhow::Error) {
-        self.resting.insert(source, now() + rest_secs(e));
+        self.resting.insert(source, self.now() + rest_secs(e));
         if e.is::<OnlyHidden>() {
             self.all_hidden.insert(source);
         } else {
@@ -235,7 +235,7 @@ impl Service {
             }
         }
         Err(first_error.unwrap_or_else(|| {
-            let now = now();
+            let now = self.now();
             let wait = self
                 .resting
                 .values()
@@ -340,7 +340,7 @@ impl Service {
     fn gives_no_batch(&self, source: SourceId) -> bool {
         self.no_batches
             .get(&source)
-            .is_some_and(|&until| now() < until)
+            .is_some_and(|&until| self.now() < until)
     }
 
     /// Asks `source` for a new batch if it may be asked. Fails only if that
@@ -360,7 +360,7 @@ impl Service {
                 self.log(&format!("no new photos from {}: {e:#}", source.name()));
                 // The favorites folder is free to list again at any time.
                 if source != SourceId::Favorites {
-                    self.no_batches.insert(source, now() + rest_secs(&e));
+                    self.no_batches.insert(source, self.now() + rest_secs(&e));
                 }
                 Ok(false)
             }
@@ -448,7 +448,7 @@ impl Service {
             collections: &self.config.collections,
             username: &self.config.username,
             size: (width, height),
-            today: now(),
+            today: self.now(),
             favorites_dir: &favorites_dir,
             pexels_pages: self.state.pexels_pages,
             random,

@@ -12,7 +12,7 @@ use super::{Service, FALLBACK_SIZE, RETRY_AFTER_SECS};
 use crate::source::{unsplash, Candidate, SourceId};
 use crate::store::{Set, Wallpaper};
 use crate::wallpaper::{Display, Layout};
-use crate::{now, store, wallpaper};
+use crate::{store, wallpaper};
 
 pub(super) fn wallpaper_from(c: Candidate, file: PathBuf, display: Option<Display>) -> Wallpaper {
     Wallpaper {
@@ -46,7 +46,7 @@ impl Service {
         match result {
             Ok(()) => self.error = None,
             Err(e) => {
-                self.last_failed_fetch = now();
+                self.last_failed_fetch = self.now();
                 self.fail(e);
             }
         }
@@ -82,7 +82,7 @@ impl Service {
         }
         self.state.current = Some(next);
         self.state.placed_for = displays;
-        self.state.last_rotated = now();
+        self.state.last_rotated = self.now();
         self.state.keep_cache = false;
         self.save_state();
         self.cleanup();
@@ -218,7 +218,7 @@ impl Service {
     }
 
     pub(super) fn prefetch_if_needed(&mut self) {
-        if !self.can_fetch() || now() < self.last_failed_fetch + RETRY_AFTER_SECS {
+        if !self.can_fetch() || self.now() < self.last_failed_fetch + RETRY_AFTER_SECS {
             return;
         }
         let displays = self.live_displays();
@@ -233,7 +233,7 @@ impl Service {
         let each = self.each(&displays);
         if each {
             if let Err(e) = self.top_up_next(&displays) {
-                self.last_failed_fetch = now();
+                self.last_failed_fetch = self.now();
                 self.log(&format!("prefetch failed: {e:#}"));
                 return;
             }
@@ -256,7 +256,7 @@ impl Service {
                 self.cleanup();
             }
             Err(e) => {
-                self.last_failed_fetch = now();
+                self.last_failed_fetch = self.now();
                 self.log(&format!("prefetch failed: {e:#}"));
             }
         }
@@ -338,6 +338,8 @@ mod tests {
     // they would be unused and fail `clippy -D warnings`.
     #[cfg(target_os = "linux")]
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::now;
     #[cfg(target_os = "linux")]
     use crate::service::test_support::{photo, screen, service};
     #[cfg(target_os = "linux")]

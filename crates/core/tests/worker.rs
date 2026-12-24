@@ -629,6 +629,106 @@ fn changing_sources_drops_the_prefetched_photo() {
     assert_eq!(snap.current[0].source, "Unsplash");
 }
 
+const HOUR: i64 = 3600;
+const YEAR: i64 = 365 * 24 * HOUR;
+
+/// #117: a rotation time that hasn't come yet can't be right.
+#[test]
+fn a_clock_that_was_ahead_does_not_stop_rotation() {
+    let mut w = World::new(
+        Config {
+            interval_minutes: 60,
+            ..config(&[SourceId::Favorites])
+        },
+        vec![screen("1", 160, 90)],
+    );
+    w.add_favorites(&["a.png", "b.png"]);
+    w.run(Command::Next(None));
+    // As saved by a rotation while the clock was a year ahead.
+    let mut state = w.state();
+    state.last_rotated = rotator_core::now() + YEAR as u64;
+    state.save(&w.paths.state_file).unwrap();
+    let mut w = w.restart();
+    let snap = w.run(Command::Tick);
+    assert!(snap.next_rotation_at.unwrap() <= rotator_core::now() + 3600);
+    assert!(w.state().last_rotated <= rotator_core::now(), "and saved");
+}
+
+#[test]
+fn a_clock_that_jumps_causes_one_early_rotation_at_most() {
+    let mut w = World::new(
+        Config {
+            interval_minutes: 60,
+            ..config(&[SourceId::Favorites])
+        },
+        vec![screen("1", 160, 90)],
+    );
+    w.add_favorites(&["a.png", "b.png", "c.png"]);
+    // Rotations after each jump, in ticks that take no time.
+    for (ahead, rotations) in [
+        (0, 1), // the first photo
+        (YEAR, 1),
+        (0, 0),
+        (HOUR - 60, 0),
+        (HOUR + 1, 1), // one interval after the clock was put right
+        (-YEAR, 0),
+        (HOUR - YEAR - 60, 0),
+        (HOUR - YEAR + 1, 1),
+        (0, 1),
+    ] {
+        w.clock_ahead.store(ahead, Ordering::SeqCst);
+        let before = w.applied().len();
+        for _ in 0..4 {
+            w.run(Command::Tick);
+        }
+        assert_eq!(w.applied().len() - before, rotations, "{ahead} s ahead");
+        let clock = rotator_core::now().saturating_add_signed(ahead);
+        assert!(w.svc.snapshot().next_rotation_at.unwrap() <= clock + 3600);
+    }
+}
+
+/// Waits that began while the clock was ahead last no longer than usual once
+/// it is right again, and no shorter: the source isn't asked at once.
+#[test]
+fn waits_from_the_future_are_not_longer_than_usual() {
+    let minutes = |w: &World, m: i64| w.clock_ahead.store(m * 60 + 1, Ordering::SeqCst);
+
+    // Ticks retry 15 minutes after a failure, and the source rests for 10.
+    let mut w = World::new(config(&[SourceId::Pexels]), vec![screen("1", 160, 90)]);
+    w.clock_ahead.store(YEAR, Ordering::SeqCst);
+    w.api.status(Route::PexelsCurated, 500);
+    assert!(w.run(Command::Tick).error.is_some());
+    w.api.status(Route::PexelsCurated, 200);
+    let asked = w.api.requests().len();
+    for m in [0, 14] {
+        minutes(&w, m);
+        w.run(Command::Tick);
+        assert_eq!(w.api.requests().len(), asked, "{m} minutes");
+    }
+    minutes(&w, 15);
+    assert_eq!(w.run(Command::Tick).current.len(), 1, "15 minutes");
+
+    // A rate-limited source rests for 20, also when only batches are refused.
+    let mut empty = World::new(config(&[SourceId::Pexels]), vec![screen("1", 160, 90)]);
+    empty.clock_ahead.store(YEAR, Ordering::SeqCst);
+    let queued = photos_smaller_than_the_screen(9);
+    queued.clock_ahead.store(YEAR, Ordering::SeqCst);
+    for w in [&mut empty, &mut { queued }] {
+        w.api.status(Route::PexelsCurated, 429);
+        w.run(Command::Next(None));
+        let asked = w.api.to(Route::PexelsCurated).len();
+        for m in [0, 19] {
+            minutes(w, m);
+            w.run(Command::Next(None));
+            assert_eq!(w.api.to(Route::PexelsCurated).len(), asked, "{m} minutes");
+        }
+        w.api.status(Route::PexelsCurated, 200);
+        minutes(w, 20);
+        assert_eq!(w.run(Command::Next(None)).error, None);
+        assert!(w.api.to(Route::PexelsCurated).len() > asked, "20 minutes");
+    }
+}
+
 #[test]
 fn failed_apply_keeps_the_photo_for_later() {
     let mut w = World::new(config(&[SourceId::Favorites]), vec![screen("1", 100, 100)]);

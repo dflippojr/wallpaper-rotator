@@ -44,7 +44,7 @@ use crate::paths::Paths;
 use crate::source::{unsplash, SourceId};
 use crate::store::{HiddenPhoto, Set, State};
 use crate::wallpaper::{Display, Layout};
-use crate::{log, net, now, store};
+use crate::{log, net, store};
 
 const TICK: Duration = Duration::from_secs(60);
 /// Wait this long after every source failed before trying again on a tick.
@@ -82,6 +82,8 @@ pub enum Command {
 pub type ApplyFn = Box<dyn Fn(&Layout) -> Result<()> + Send>;
 pub type DisplaysFn = Box<dyn Fn() -> Vec<Display> + Send>;
 pub type NotifyFn = Box<dyn Fn(&Snapshot) + Send>;
+/// Seconds since the Unix epoch.
+pub type ClockFn = Box<dyn Fn() -> u64 + Send>;
 
 /// How the worker reaches the platform and the UI.
 pub struct Hooks {
@@ -98,6 +100,7 @@ pub struct Service {
     state: State,
     hooks: Hooks,
     http: Http,
+    clock: ClockFn,
     /// Displays as of the last check, to notice monitors coming and going.
     displays: Vec<Display>,
     busy: bool,
@@ -141,6 +144,16 @@ impl Service {
         Self::build(paths, hooks, http, false)
     }
 
+    /// Decides what is due by `clock` instead of the system's (tests move it).
+    pub fn with_clock(mut self, clock: ClockFn) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
     fn build(paths: Paths, hooks: Hooks, http: Http, env_keys: bool) -> Result<Self> {
         // A broken file is logged and left for the user to fix: Save and Pause
         // keep failing on it, so nothing writes these defaults over it.
@@ -160,6 +173,7 @@ impl Service {
             state,
             hooks,
             http,
+            clock: Box::new(crate::now),
             displays: Vec::new(),
             busy: false,
             error: None,
@@ -456,12 +470,12 @@ impl Service {
         if current_missing {
             // No wallpaper yet (or the OS purged the cache): get one, unless
             // the last attempt just failed.
-            return now() >= self.last_failed_fetch + RETRY_AFTER_SECS;
+            return self.now() >= self.last_failed_fetch + RETRY_AFTER_SECS;
         }
         !self.config.paused
             && self.config.interval_minutes > 0
-            && now() >= self.state.last_rotated.saturating_add(self.interval_secs())
-            && now() >= self.last_failed_fetch + RETRY_AFTER_SECS
+            && self.now() >= self.state.last_rotated.saturating_add(self.interval_secs())
+            && self.now() >= self.last_failed_fetch + RETRY_AFTER_SECS
     }
 
     /// The rotation interval in seconds; a huge hand-edited value saturates.
@@ -506,7 +520,7 @@ impl Service {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::now;
     use crate::service::rotation::largest;
     use crate::service::test_support::{cached, screen, service};
     use std::fs;

@@ -5,7 +5,7 @@ pub mod stub_api;
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use image::{Rgb, RgbImage};
@@ -30,6 +30,8 @@ pub struct World {
     pub screens: Arc<Mutex<Vec<Display>>>,
     /// Makes setting the wallpaper fail while set.
     pub apply_fails: Arc<AtomicBool>,
+    /// How many seconds the worker's clock is ahead of the real one.
+    pub clock_ahead: Arc<AtomicI64>,
     applied: Arc<Mutex<Vec<Layout>>>,
     _dir: TempDir,
 }
@@ -94,13 +96,21 @@ impl World {
             }),
             notify: Box::new(|_| {}),
         };
-        let svc = Service::with_http(paths.clone(), hooks, api.http()).unwrap();
+        let clock_ahead = Arc::new(AtomicI64::new(0));
+        let clock = Box::new({
+            let ahead = clock_ahead.clone();
+            move || rotator_core::now().saturating_add_signed(ahead.load(Ordering::SeqCst))
+        });
+        let svc = Service::with_http(paths.clone(), hooks, api.http())
+            .unwrap()
+            .with_clock(clock);
         Self {
             api,
             paths,
             svc,
             screens,
             apply_fails,
+            clock_ahead,
             applied,
             _dir: dir,
         }
