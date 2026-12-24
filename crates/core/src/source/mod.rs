@@ -455,6 +455,29 @@ pub fn crop(src: &Path, width: u32, height: u32, dest: &Path, landscape_only: bo
     fit_rgb8(photo, width, height, |rgb| write_jpeg(rgb, dest))
 }
 
+/// Cuts off most of what [`fit_rgb8`]'s crop would throw away, if that is a
+/// lot: the photo is scaled whole before it is cropped, and a 4000x20 strip
+/// covers a 4K display only at 432000x2160, 2.8 GB (#116). Half as much again
+/// as the display shows stays, so the crop has the same middle and the same
+/// neighbouring pixels to blend; an ordinary photo has no more than that and
+/// is left as it is.
+fn trim_overflow(photo: DynamicImage, width: u32, height: u32) -> DynamicImage {
+    let (w, h) = (photo.width(), photo.height());
+    // One and a half times the part of a side that is shown, given the other
+    // side. The rest is even, so that the middle stays the middle.
+    let keep = |side: u32, other: u32, shown: u32, by: u32| {
+        let most = (3 * u64::from(other) * u64::from(shown)).div_ceil(2 * u64::from(by.max(1)));
+        let most = most.max(1);
+        let most = most + (u64::from(side).abs_diff(most) % 2);
+        u32::try_from(most).map_or(side, |most| most.min(side))
+    };
+    let (kept_w, kept_h) = (keep(w, h, width, height), keep(h, w, height, width));
+    if (kept_w, kept_h) == (w, h) {
+        return photo;
+    }
+    photo.crop_imm((w - kept_w) / 2, (h - kept_h) / 2, kept_w, kept_h)
+}
+
 /// Hands `use_it` the photo as RGB8 at `width`x`height`: scaled to cover that
 /// size and cropped from the middle, unless it has that size already. An RGB8
 /// photo is moved, not copied. A resized original is freed before `use_it`
@@ -468,6 +491,7 @@ pub(crate) fn fit_rgb8<T>(
     let rgb = if (photo.width(), photo.height()) == (width, height) {
         photo.into_rgb8()
     } else {
+        let photo = trim_overflow(photo, width, height);
         let fitted = photo.resize_to_fill(width, height, FilterType::CatmullRom);
         drop(photo);
         fitted.into_rgb8()
@@ -862,16 +886,14 @@ pub(crate) mod tests {
         assert!(error.contains("limit"), "{error}");
     }
 
-    /// The most bytes a fit may allocate at once, as a multiple of its output.
-    const FEW: usize = 4;
-
     /// Fits a `w`x`h` photo and returns how many buffers were bigger than a
-    /// few times the output.
+    /// few times the photo and the output. A photo one pixel wide on an
+    /// ultrawide display needs the most, 4.8 times.
     fn oversized_buffers((w, h): (u32, u32), (width, height): (u32, u32)) -> usize {
         let photo = DynamicImage::ImageRgb8(RgbImage::from_pixel(w, h, Rgb([9, 9, 9])));
-        // The photo itself is as big as it is; only the fit is measured.
-        let output = width as usize * height as usize * 3;
-        let (size, oversized) = large_allocations(FEW * output + 1, || {
+        let bytes = |w: u32, h: u32| w as usize * h as usize * 3;
+        let few = 5 * (bytes(w, h) + bytes(width, height));
+        let (size, oversized) = large_allocations(few, || {
             fit_rgb8(photo, width, height, |rgb| rgb.dimensions())
         });
         assert_eq!(size, (width, height), "from {w}x{h}");
