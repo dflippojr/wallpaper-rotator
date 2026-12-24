@@ -142,7 +142,9 @@ impl Sandbox {
             for entry in fs::read_dir(folder).unwrap() {
                 let path = entry.unwrap().path();
                 if path == self.root().join("bin") {
-                } else if path.is_dir() {
+                    continue;
+                }
+                if path.is_dir() {
                     folders.push(path);
                 } else {
                     files.insert(path.clone(), fs::read_to_string(path).unwrap());
@@ -346,6 +348,39 @@ fn favorites_inside_an_app_folder_stay() {
     }
 }
 
+/// The script reads only a plain path from the config. If the app had to
+/// write the favorites folder in another way, the script deletes no folder
+/// that might hold it, and says why.
+#[test]
+fn nothing_is_removed_when_the_favorites_setting_cannot_be_read() {
+    for name in ["both \" and '", "new\nline '", "back\\slash \" '"] {
+        let mut s = Sandbox::new();
+        let config = s.point(CONFIG, "conf").join("wallpaperrotator/config.toml");
+        let data = s.point(DATA, "data").join("wallpaperrotator");
+        let cache = s.point(CACHE, "cache").join("wallpaperrotator");
+        let favorites = data.join(name);
+        // As the app writes it.
+        let setting = BTreeMap::from([("favorites_dir", &favorites)]);
+        s.put(&config, &toml::to_string_pretty(&setting).unwrap());
+        s.put(&favorites.join("photo.jpg"), KEEP);
+        s.put(&cache.join("images/a.jpg"), CACHED);
+        let before = s.files();
+        for args in [&["--uninstall", "--purge"][..], &["--uninstall"]] {
+            let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
+            let output = s
+                .command("/bin/bash")
+                .arg(script)
+                .args(args)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(s.files(), before, "{name:?} {args:?}\n{text}");
+            assert!(!output.status.success(), "{text}");
+            assert!(text.contains(config.to_str().unwrap()), "{text}");
+        }
+    }
+}
+
 /// The variables may name one folder, or one inside another. Without --purge
 /// the settings still stay.
 #[test]
@@ -420,6 +455,8 @@ fn the_script_and_the_app_agree_on_every_folder() {
                 let output = s
                     .command(env!("CARGO_BIN_EXE_wallpaper-rotator-cli"))
                     .arg("paths")
+                    // Under cargo llvm-cov, not into the sandbox.
+                    .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|f| ("LLVM_PROFILE_FILE", f)))
                     .output()
                     .unwrap();
                 let text = String::from_utf8(output.stdout).unwrap();
