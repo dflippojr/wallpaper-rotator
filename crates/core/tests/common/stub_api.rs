@@ -386,7 +386,10 @@ fn image_size(request: &Request) -> (u32, u32) {
 /// Picture number `number`: soft patches, laid out differently for each.
 pub fn picture(number: u32, width: u32, height: u32) -> RgbImage {
     let patches = RgbImage::from_fn(9, 7, |x, y| {
-        let mut n = (number * 1009 + y * 31 + x + 1).wrapping_mul(0x9e37_79b1);
+        let mut n = number
+            .wrapping_mul(1009)
+            .wrapping_add(y * 31 + x + 1)
+            .wrapping_mul(0x9e37_79b1);
         n = (n ^ (n >> 15)).wrapping_mul(0x85eb_ca77);
         let light = (n >> 24) as u8;
         Rgb([light, light, 100])

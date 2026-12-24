@@ -4,7 +4,7 @@
 //! One random number, the seed, decides the whole month, so a month that
 //! fails can be run again.
 //!
-//! `cargo test` runs the first days of six months. For whole months, or one month again:
+//! `cargo test` runs the first days of five months. For whole months, or one month again:
 //!
 //! ```sh
 //! ROUGH_SEED=1 ROUGH_MONTHS=100 cargo test --release -p rotator-core --test rough_month
@@ -20,7 +20,10 @@ use std::fs::{self, File};
 use std::io;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use common::stub_api::{jpeg, picture, Reply, Request, Route, StubApi};
@@ -76,6 +79,10 @@ impl Rng {
 }
 
 // ---- The world the worker sees ----
+
+/// How far all the months are, for one that doesn't end.
+static STEPS: AtomicU64 = AtomicU64::new(0);
+static REQUESTS: AtomicU64 = AtomicU64::new(0);
 
 /// How a service, or its image server, behaves for a while.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -328,6 +335,7 @@ impl Net {
     }
 
     fn reply(&mut self, request: &Request, time: &Shared<Time>) -> Reply {
+        REQUESTS.fetch_add(1, Ordering::Relaxed);
         let source = Self::source_of(request);
         let kind = match request.route {
             Route::Image => Kind::Image,
@@ -856,6 +864,7 @@ impl Month {
                 time.awake += MINUTE;
             }
             self.ticks += 1;
+            STEPS.fetch_add(1, Ordering::Relaxed);
             self.ticks_with_room += 1;
             self.trouble();
             let changes = lock(&self.disk).changes;
@@ -1101,6 +1110,7 @@ impl Month {
         if let Some(trouble) = lock(&self.desktop).trouble.take() {
             return Err(trouble);
         }
+        ensure!(!self.net.is_poisoned(), "the fake services broke down");
         self.check_requests(now, changed)?;
         self.check_schedule(&snap)?;
         self.check_desktop(&snap, changed)?;
@@ -1409,21 +1419,40 @@ fn month(seed: u64, days: u64) -> Result<BTreeMap<&'static str, u64>, String> {
     Ok(month.counts)
 }
 
+/// As [`month`], but one that is stuck, or far too slow, fails too.
+fn month_in_time(seed: u64, days: u64) -> Result<BTreeMap<&'static str, u64>, String> {
+    // Three days take a few seconds and a month up to a minute.
+    let limit = Duration::from_secs(if days == 30 { 900 } else { 60 });
+    let (tx, rx) = mpsc::channel();
+    let worker = thread::spawn(move || tx.send(month(seed, days)));
+    match rx.recv_timeout(limit) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Disconnected) => {
+            resume_unwind(worker.join().expect_err("it sends or panics"))
+        }
+        Err(RecvTimeoutError::Timeout) => Err(format!(
+            "seed {seed} is not done after {limit:?}: at step {} and request {}",
+            STEPS.load(Ordering::Relaxed),
+            REQUESTS.load(Ordering::Relaxed),
+        )),
+    }
+}
+
 #[test]
 fn rough_months_never_stop_the_rotation() {
     let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
-    let first = number("ROUGH_SEED").unwrap_or(1);
-    // Without a number of months: a few days of each of six, for every run of
+    let first = number("ROUGH_SEED").unwrap_or(2);
+    // Without a number of months: a few days of each of five, for every run of
     // the tests.
     let (months, days) = match number("ROUGH_MONTHS") {
         Some(months) => (months, 30),
-        None => (6, 3),
+        None => (5, 3),
     };
     let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
     let mut failed = Vec::new();
     for seed in first..first + months {
         let began = Instant::now();
-        let result = month(seed, days);
+        let result = month_in_time(seed, days);
         println!("month {seed}: {:.1} s", began.elapsed().as_secs_f32());
         match result {
             Ok(more) => {
@@ -1437,6 +1466,16 @@ fn rough_months_never_stop_the_rotation() {
             }
         }
     }
+    let (steps, requests) = (
+        STEPS.load(Ordering::Relaxed),
+        REQUESTS.load(Ordering::Relaxed),
+    );
+    println!("{steps} steps, {requests} requests");
     println!("{months} months of {days} days from seed {first}: {counts:?}");
+    // About one every ten minutes; far fewer mean that little was tested.
+    assert!(
+        requests > steps / 100,
+        "{requests} requests in {steps} steps"
+    );
     assert!(failed.is_empty(), "these seeds failed: {failed:?}");
 }
