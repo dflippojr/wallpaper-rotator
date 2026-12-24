@@ -1,7 +1,7 @@
 //! HTTP shared by every photo source.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 use std::time::Duration;
@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use serde::de::DeserializeOwned;
 
-use crate::source;
+use crate::{source, store};
 
 const MAX_IMAGE_BYTES: u64 = 80 * 1024 * 1024;
 /// Wikimedia asks API clients to say who they are.
@@ -154,7 +154,7 @@ impl Http {
         let result = (|| -> Result<u64> {
             let response = self.get(name, url, &[])?;
             let mut reader = response.into_body().into_reader().take(MAX_IMAGE_BYTES + 1);
-            let mut file = File::create(&part)?;
+            let mut file = store::NewFile::create(&part)?;
             let written = io::copy(&mut reader, &mut file)?;
             if written > MAX_IMAGE_BYTES {
                 bail!("image is larger than {} MB", MAX_IMAGE_BYTES / 1024 / 1024);
@@ -164,11 +164,11 @@ impl Http {
         })();
         match result {
             Ok(written) => {
-                fs::rename(&part, dest)?;
+                store::rename(&part, dest)?;
                 Ok(written)
             }
             Err(e) => {
-                let _ = fs::remove_file(&part);
+                let _ = store::remove_file(&part);
                 Err(e)
             }
         }

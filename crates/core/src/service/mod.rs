@@ -164,6 +164,13 @@ impl Service {
         self
     }
 
+    /// Makes the same random choices for the same `seed`, so that a test can
+    /// be repeated.
+    pub fn with_random(mut self, seed: u64) -> Self {
+        self.rng = seed | 1;
+        self
+    }
+
     fn now(&self) -> u64 {
         (self.clock)()
     }
@@ -236,10 +243,15 @@ impl Service {
         (tx, handle)
     }
 
-    fn run(mut self, rx: Receiver<Command>) {
+    /// What the worker does first.
+    pub fn start(&mut self) {
         // Clean up anything left from a crash before doing anything else.
         self.cleanup();
         self.handle(Command::Tick);
+    }
+
+    fn run(mut self, rx: Receiver<Command>) {
+        self.start();
         loop {
             let command = match rx.recv_timeout(TICK) {
                 Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,

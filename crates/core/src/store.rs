@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -227,6 +229,87 @@ fn set_or_photo<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Set>, D::Error
     }))
 }
 
+/// A change the app is about to make on the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskOp<'a> {
+    Create,
+    /// Write this many bytes.
+    Write(usize),
+    /// Wait until the file is safe from a power cut.
+    Sync,
+    /// Rename to this path.
+    Rename(&'a Path),
+    Remove,
+}
+
+/// Decides what happens to a change to the file at this path: an error stops
+/// it. Otherwise it returns how many bytes to write at most; a `Sync` that
+/// gets 0 is left out.
+pub type DiskFn = Box<dyn FnMut(DiskOp, &Path) -> io::Result<usize>>;
+
+thread_local! {
+    static DISK: RefCell<Option<DiskFn>> = const { RefCell::new(None) };
+}
+
+/// Sends every change this thread makes to the cache, the state and the
+/// config through `disk` first. For tests that fill the disk or stop the app
+/// between two writes; the app never calls it.
+pub fn watch_disk(disk: Option<DiskFn>) {
+    DISK.with(|d| *d.borrow_mut() = disk);
+}
+
+fn ask(op: DiskOp, path: &Path) -> io::Result<usize> {
+    DISK.with(|d| match d.borrow_mut().as_mut() {
+        Some(disk) => disk(op, path),
+        None => Ok(usize::MAX),
+    })
+}
+
+/// A file being written. Images, the state and the config all go through it.
+#[derive(Debug)]
+pub(crate) struct NewFile {
+    file: File,
+    path: PathBuf,
+}
+
+impl NewFile {
+    pub(crate) fn create(path: &Path) -> io::Result<Self> {
+        ask(DiskOp::Create, path)?;
+        Ok(Self {
+            file: File::create(path)?,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub(crate) fn sync_all(&self) -> io::Result<()> {
+        match ask(DiskOp::Sync, &self.path)? {
+            0 => Ok(()),
+            _ => self.file.sync_all(),
+        }
+    }
+}
+
+impl Write for NewFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let most = ask(DiskOp::Write(bytes.len()), &self.path)?;
+        self.file.write(&bytes[..bytes.len().min(most)])
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    ask(DiskOp::Rename(to), from)?;
+    fs::rename(from, to)
+}
+
+pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
+    ask(DiskOp::Remove, path)?;
+    fs::remove_file(path)
+}
+
 /// Replaces `path` with `bytes` in one rename, so a reader sees the old file
 /// or the new one, never part of either. Each write gets its own temporary
 /// file next to `path` (#92): two writes at once can't mix, and the last
@@ -243,13 +326,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         WRITES.fetch_add(1, Ordering::Relaxed)
     ));
     let tmp = path.with_file_name(name);
-    let written = fs::write(&tmp, bytes)
+    let written = NewFile::create(&tmp)
+        .and_then(|mut file| file.write_all(bytes))
         .with_context(|| format!("could not write {}", tmp.display()))
         .and_then(|()| {
-            fs::rename(&tmp, path).with_context(|| format!("could not replace {}", path.display()))
+            rename(&tmp, path).with_context(|| format!("could not replace {}", path.display()))
         });
     if written.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_file(&tmp);
     }
     written
 }
@@ -300,7 +384,7 @@ pub fn cleanup(images_dir: &Path, state: &mut State, cap_bytes: u64) -> Result<C
             continue;
         }
         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        if fs::remove_file(&path).is_ok() {
+        if remove_file(&path).is_ok() {
             report.removed_files += 1;
             report.removed_bytes += size;
         }
@@ -322,7 +406,7 @@ pub fn cleanup(images_dir: &Path, state: &mut State, cap_bytes: u64) -> Result<C
         state.next = None;
         for file in only_next {
             let size = size(&file);
-            if fs::remove_file(&file).is_ok() {
+            if remove_file(&file).is_ok() {
                 report.removed_files += 1;
                 report.removed_bytes += size;
             }

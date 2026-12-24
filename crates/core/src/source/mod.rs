@@ -8,7 +8,7 @@ pub mod pexels;
 pub mod unsplash;
 pub mod wallhaven;
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Keys;
 use crate::net::{part_path, Http};
 use crate::probe::{Fixture, Probe, ProbeArgs};
+use crate::store;
 
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -363,7 +364,7 @@ pub fn fetch_image(
         }
         Ok(())
     })();
-    let _ = fs::remove_file(&original);
+    let _ = store::remove_file(&original);
     result
 }
 
@@ -505,15 +506,15 @@ pub fn write_jpeg(img: &image::RgbImage, dest: &Path) -> Result<()> {
     }
     let part = part_path(dest);
     let result = (|| -> Result<()> {
-        let mut out = BufWriter::new(File::create(&part)?);
+        let mut out = BufWriter::new(store::NewFile::create(&part)?);
         JpegEncoder::new_with_quality(&mut out, 90).encode_image(img)?;
         out.into_inner()?.sync_all()?;
         Ok(())
     })();
     match result {
-        Ok(()) => Ok(fs::rename(&part, dest)?),
+        Ok(()) => Ok(store::rename(&part, dest)?),
         Err(e) => {
-            let _ = fs::remove_file(&part);
+            let _ = store::remove_file(&part);
             Err(e.context("could not write the wallpaper image"))
         }
     }

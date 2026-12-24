@@ -11,7 +11,7 @@ use super::Service;
 use crate::config::{Config, Unparseable};
 use crate::paths::Paths;
 use crate::source::{favorites, SourceId};
-use crate::store::Wallpaper;
+use crate::store::{self, NewFile, Wallpaper};
 
 /// Where "Save to favorites" copies photos: the folder the config names, or
 /// the default one.
@@ -81,14 +81,14 @@ fn copy_whole(src: &Path, dest: &Path) -> io::Result<()> {
     let part = dest.with_file_name(format!(".wallpaper-rotator-{}.part", std::process::id()));
     let mut photo = File::open(src)?;
     let copied = (|| {
-        let mut out = File::create(&part)?;
+        let mut out = NewFile::create(&part)?;
         io::copy(&mut photo, &mut out)?;
         out.sync_all()?;
         drop(out);
-        fs::rename(&part, dest)
+        store::rename(&part, dest)
     })();
     if copied.is_err() {
-        let _ = fs::remove_file(&part);
+        let _ = store::remove_file(&part);
     }
     copied
 }
