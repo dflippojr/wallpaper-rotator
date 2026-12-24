@@ -366,6 +366,36 @@ pub fn write_for_current_user(path: &Path, bytes: &[u8]) -> Result<()> {
     write_and_rename(file, bytes, &tmp, path)
 }
 
+/// Limits an existing file to the current user, with mode 600, without
+/// touching its content. If `path` is a link, nothing changes. The change is
+/// made to the opened file, and only if that is the one `path` was seen to
+/// name: it may have been replaced in between.
+#[cfg(unix)]
+pub(crate) fn limit_to_current_user(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let named = match fs::symlink_metadata(path) {
+        Ok(named) => named,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !named.is_file() || named.mode() & 0o044 == 0 {
+        return Ok(());
+    }
+    let file = File::open(path)?;
+    let opened = file.metadata()?;
+    if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+        return Ok(());
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+}
+
+/// Other systems have no file modes.
+#[cfg(not(unix))]
+pub(crate) fn limit_to_current_user(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// A temporary name next to `path` that no other write of this process uses.
 /// Creates the folder if it is missing.
 fn temporary_beside(path: &Path) -> Result<PathBuf> {
