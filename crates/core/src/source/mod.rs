@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageReader};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Keys;
@@ -395,16 +396,59 @@ pub fn image_url(candidate: &Candidate, width: u32, height: u32) -> Option<Strin
     })
 }
 
-/// Scales `src` to cover `width`x`height`, crops the overflow from the
+/// A decoder for the image at `path`, and how the image must be turned to be
+/// upright: cameras store the sensor's pixels as they are and say so in an
+/// EXIF tag (#110). A tag that can't be read turns nothing.
+fn open_image(path: &Path) -> Result<(impl ImageDecoder, Orientation)> {
+    let mut decoder = ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .with_context(|| format!("could not open {}", path.display()))?
+        .into_decoder()
+        .with_context(|| format!("could not read the image in {}", path.display()))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    Ok((decoder, orientation))
+}
+
+/// The width and height of the image at `path` when it is upright, from its
+/// header only.
+pub(crate) fn upright_size(path: &Path) -> Result<(u32, u32)> {
+    let (decoder, orientation) = open_image(path)?;
+    let (width, height) = decoder.dimensions();
+    Ok(match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (height, width),
+        Orientation::NoTransforms
+        | Orientation::Rotate180
+        | Orientation::FlipHorizontal
+        | Orientation::FlipVertical => (width, height),
+    })
+}
+
+/// Decodes the image at `path` and turns it upright.
+fn decode_upright(path: &Path) -> Result<DynamicImage> {
+    let (mut decoder, orientation) = open_image(path)?;
+    let decoded = (|| {
+        // As `ImageReader::decode` does: `into_decoder` alone doesn't count
+        // the decoded image against the memory limit.
+        let mut limits = Limits::default();
+        limits.reserve(decoder.total_bytes())?;
+        decoder.set_limits(limits)?;
+        DynamicImage::from_decoder(decoder)
+    })();
+    let mut photo =
+        decoded.with_context(|| format!("could not read the image in {}", path.display()))?;
+    photo.apply_orientation(orientation);
+    Ok(photo)
+}
+
+/// Turns `src` upright, scales it to cover `width`x`height`, crops the overflow from the
 /// middle and writes a JPEG to `dest` (which may be `src`). With
 /// `landscape_only`, portrait images are refused: a 16:9 crop of one would
 /// keep only a strip.
 pub fn crop(src: &Path, width: u32, height: u32, dest: &Path, landscape_only: bool) -> Result<()> {
-    let photo = ImageReader::open(src)
-        .and_then(|r| r.with_guessed_format())
-        .with_context(|| format!("could not open {}", src.display()))?
-        .decode()
-        .with_context(|| format!("could not read the image in {}", src.display()))?;
+    let photo = decode_upright(src)?;
     if landscape_only && photo.height() > photo.width() {
         bail!("skipped a portrait image");
     }
@@ -798,5 +842,23 @@ pub(crate) mod tests {
             previous_crop(&src, 160, 90, &old);
             assert_eq!(fs::read(&new).unwrap(), fs::read(&old).unwrap(), "{name}");
         }
+    }
+
+    /// The decoder's memory limit still holds when the orientation is read
+    /// first: this header promises 50000x50000 pixels, 7.5 GB.
+    #[test]
+    fn an_image_too_big_to_decode_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("huge.jpg");
+        let mut bytes = jpeg_with_orientation(&quarters(16, 16), 1);
+        // The start-of-frame segment: length, precision, height, width.
+        let sof = bytes.windows(2).position(|b| b == [0xFF, 0xC0]).unwrap();
+        for at in [sof + 5, sof + 7] {
+            bytes[at..at + 2].copy_from_slice(&50_000u16.to_be_bytes());
+        }
+        fs::write(&src, bytes).unwrap();
+        assert_eq!(upright_size(&src).unwrap(), (50_000, 50_000));
+        let error = format!("{:#}", decode_upright(&src).unwrap_err());
+        assert!(error.contains("limit"), "{error}");
     }
 }

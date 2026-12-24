@@ -7,7 +7,7 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 
-use super::{Candidate, Image, SourceId};
+use super::{upright_size, Candidate, Image, SourceId};
 
 const EXTENSIONS: [&str; 3] = ["jpg", "jpeg", "png"];
 
@@ -40,7 +40,7 @@ pub fn batch(dir: &Path) -> Result<Vec<Candidate>> {
             continue;
         };
         // Header only; skip anything that isn't a readable image.
-        let Ok((width, height)) = image::image_dimensions(&path) else {
+        let Ok((width, height)) = upright_size(&path) else {
             continue;
         };
         let (author, link) = credit(stem);
