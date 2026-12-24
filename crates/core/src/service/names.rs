@@ -1,5 +1,5 @@
-//! Cache file names: a readable, portable stem for each photo ID that
-//! never collides with another ID's.
+//! Names for cache files and saved favorites: readable and portable, and
+//! never the same for two photo IDs.
 
 use std::path::{Path, PathBuf};
 
@@ -10,6 +10,11 @@ use crate::now;
 /// How much of `safe_name` a cache file name keeps. Even in 4-byte characters
 /// this leaves the name, with its hash and size, under the usual 255 bytes.
 const CACHE_NAME_CHARS: usize = 40;
+/// How many bytes of `safe_name` go before the hash in a saved favorite's ID.
+/// With the hash, the source and ".jpg", at least 100 of the usual 255 bytes
+/// are left for the author.
+const HASHED_ID_BYTES: usize = 96;
+
 /// Keeps file names portable: letters, digits, `-`, `_`, spaces and dots.
 pub(super) fn safe_name(s: &str) -> String {
     let cleaned: String = s
@@ -36,11 +41,31 @@ pub(super) fn safe_name(s: &str) -> String {
 /// collide, and a collision puts one photo in another's file.
 pub(super) fn cache_stem(id: &str) -> String {
     let readable: String = safe_name(id).chars().take(CACHE_NAME_CHARS).collect();
-    let hash: String = Sha256::digest(id)[..16]
+    format!("{readable}-{}", hash(id))
+}
+
+/// The ID in a saved favorite's name when `safe_name` alone would lose part
+/// of it, or it is too long: as `cache_stem`, but with more of the title.
+pub(super) fn hashed_id(id: &str) -> String {
+    format!("{}-{}", cut(&safe_name(id), HASHED_ID_BYTES), hash(id))
+}
+
+/// The first 128 bits of the ID's SHA-256, in hex.
+fn hash(id: &str) -> String {
+    Sha256::digest(id)[..16]
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("{readable}-{hash}")
+        .collect()
+}
+
+/// The start of `s`, at most `max` bytes, cut between characters. Disks limit
+/// names in bytes, and a character takes up to 4.
+pub(super) fn cut(s: &str, max: usize) -> &str {
+    let mut end = max.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// A new file for a stitched image, named for its first photo and the time,
