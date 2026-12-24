@@ -73,12 +73,16 @@ fn file_name(source: SourceId, author: &str, id: &str) -> String {
     format!("{}.jpg", favorites::stem(source, author, id))
 }
 
+/// How the name of a copy that isn't finished starts and ends, around the
+/// process ID.
+pub(super) const PART: (&str, &str) = (".wallpaper-rotator-", ".part");
+
 /// Copies `src` to `dest` in one rename, so a copy that fails part-way (the
 /// disk is full, a network folder goes away) leaves nothing behind. The
 /// temporary name isn't an image's, so the favorites source never offers it,
 /// and is short, because `dest`'s may already be as long as the disk allows.
 fn copy_whole(src: &Path, dest: &Path) -> io::Result<()> {
-    let part = dest.with_file_name(format!(".wallpaper-rotator-{}.part", std::process::id()));
+    let part = dest.with_file_name(format!("{}{}{}", PART.0, std::process::id(), PART.1));
     let mut photo = File::open(src)?;
     let copied = (|| {
         let mut out = NewFile::create(&part)?;

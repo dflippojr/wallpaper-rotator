@@ -2767,14 +2767,15 @@ fn a_save_that_fails_part_way_leaves_nothing_and_the_next_one_is_whole() {
 
 /// The class of bug behind #113: a file written straight to its final name is
 /// left cut off when the write stops part-way. The app writes to a temporary
-/// file, called `part` or `tmp`, and renames it.
+/// file, called `part` or `tmp`, and renames it. All of it goes through
+/// `store::NewFile`, so that a test can fill the disk or stop the app there.
 #[test]
 fn files_are_never_written_under_their_final_name() {
     // Developer tools and a test helper: none of them writes a user's file.
     const NOT_THE_APP: [&str; 3] = ["probe.rs", "live_sources.rs", "test_support.rs"];
     let core = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut folders = vec![core.join("src"), core.join("../../app/src")];
-    let mut writes = 0;
+    let (mut writes, mut wrappers) = (0, 0);
     while let Some(folder) = folders.pop() {
         for entry in fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
@@ -2791,14 +2792,16 @@ fn files_are_never_written_under_their_final_name() {
             for (n, line) in app.enumerate() {
                 let at = format!("{}:{}: {}", path.display(), n + 1, line.trim());
                 assert!(!line.contains("fs::copy("), "{at}");
-                for call in ["File::create(", "fs::write("] {
-                    if let Some((_, target)) = line.split_once(call) {
-                        assert!(
-                            target.starts_with("&part)") || target.starts_with("&tmp,"),
-                            "{at}"
-                        );
-                        writes += 1;
-                    }
+                assert!(!line.contains("fs::write("), "{at}");
+                if line.trim() == "file: File::create(path)?," && name == "store.rs" {
+                    wrappers += 1; // `NewFile` itself.
+                } else if let Some((before, target)) = line.split_once("File::create(") {
+                    assert!(
+                        before.ends_with("New")
+                            && (target.starts_with("&part)") || target.starts_with("&tmp)")),
+                        "{at}"
+                    );
+                    writes += 1;
                 }
             }
         }
@@ -2807,6 +2810,7 @@ fn files_are_never_written_under_their_final_name() {
         writes >= 4,
         "found only {writes} writes: is the scan broken?"
     );
+    assert_eq!(wrappers, 1);
 }
 
 /// `img` as a JPEG whose EXIF data says to show it turned as `orientation`

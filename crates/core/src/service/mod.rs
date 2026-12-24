@@ -249,6 +249,13 @@ impl Service {
     /// What the worker does first.
     pub fn start(&mut self) {
         // Clean up anything left from a crash before doing anything else.
+        for file in [&self.paths.state_file, &self.paths.config_file] {
+            if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
+                store::remove_leftovers(dir, &format!("{}.", name.to_string_lossy()), ".tmp");
+            }
+        }
+        let (start, end) = favorites::PART;
+        store::remove_leftovers(&self.favorites_dir(), start, end);
         self.cleanup();
         self.handle(Command::Tick);
     }

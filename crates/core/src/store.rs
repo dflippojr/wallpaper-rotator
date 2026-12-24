@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -341,6 +342,30 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = remove_file(&tmp);
     }
     written
+}
+
+/// Deletes the temporary files that crashes left in `dir`: those named
+/// `start`, digits and dots, `end`. One that changed in the last hour may
+/// still be written by another process, such as the command-line tool.
+pub fn remove_leftovers(dir: &Path, start: &str, end: &str) -> usize {
+    const OLD: Duration = Duration::from_secs(3600);
+    let is_leftover = |entry: &fs::DirEntry| {
+        let name = entry.file_name();
+        let numbers = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(start)?.strip_suffix(end));
+        let ours = numbers.is_some_and(|n| {
+            n.starts_with(|c: char| c.is_ascii_digit())
+                && n.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        });
+        let changed = || entry.metadata().and_then(|m| m.modified()).ok();
+        ours && changed().is_some_and(|at| at.elapsed().is_ok_and(|age| age > OLD))
+    };
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .filter(is_leftover)
+        .filter(|entry| remove_file(&entry.path()).is_ok())
+        .count()
 }
 
 /// Files this app writes into the images folder.
