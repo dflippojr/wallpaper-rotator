@@ -190,6 +190,20 @@ function closeSettings() {
   $("view-main").hidden = false;
 }
 
+// The cache cap to save, or null for something that isn't a whole number.
+// Blank means the default, and too small a cap is raised to the floor.
+function cacheCap() {
+  const field = $("f-cap");
+  // A number field hides text that isn't a number: its value is then blank.
+  if (field.validity.badInput) return null;
+  if (field.value === "") return 200;
+  const cap = Number(field.value);
+  if (!Number.isSafeInteger(cap)) return null;
+  // The floor is MIN_CACHE_MB in crates/core/src/config.rs (also `min` in index.html).
+  // crates/core/tests/ui_contract.rs fails if the three differ (#93).
+  return Math.max(20, cap);
+}
+
 async function saveSettings(event) {
   event.preventDefault();
   const settings = {
@@ -200,14 +214,18 @@ async function saveSettings(event) {
     username: $("f-username").value,
     interval_minutes: Number($("f-interval").value),
     paused: $("f-paused").checked,
-    // The floor is MIN_CACHE_MB in crates/core/src/config.rs (also `min` in index.html).
-    // crates/core/tests/ui_contract.rs fails if the three differ (#93).
-    cache_cap_mb: Math.max(20, Number($("f-cap").value) || 200),
+    cache_cap_mb: cacheCap(),
     start_at_login: $("f-login").checked,
     per_display: $("f-each").checked,
   };
   if (settings.sources.length === 0) {
     $("settings-error").textContent = "Tick at least one photo source.";
+    return;
+  }
+  if (settings.cache_cap_mb === null) {
+    showSettingsPanel("rotation");
+    $("settings-error").textContent = "Cache cap must be a whole number of MB.";
+    $("f-cap").focus();
     return;
   }
   try {

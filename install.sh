@@ -282,14 +282,37 @@ stop_app() {
 # ------------------------------------------------------------- uninstall --
 
 if [ "$UNINSTALL" = 1 ]; then
-  removed=""
+  removed="" favorites="$HOME/Pictures/Wallpaper Favorites"
   # remove PATH...: deletes what exists, noting it.
   remove() {
     local p
     for p in "$@"; do
       [ -e "$p" ] || continue
       run rm -rf "$p"
-      removed="$removed\n    $p"
+      removed="$removed"$'\n'"    $p"
+    done
+  }
+  # remove_own PATH: deletes one of the app's folders, except for what the
+  # `keep` list names inside it.
+  keep=()
+  remove_own() {
+    local p=$1 k child real_p real_k inside=0
+    if [ -d "$p" ] && [ ! -L "$p" ]; then
+      # By name, and by where they really are if either goes through a link.
+      real_p=$(cd -P -- "$p" 2>/dev/null && pwd -P) || real_p=$p
+      for k in "${keep[@]}"; do
+        [ -d "$k" ] || continue
+        real_k=$(cd -P -- "$k" 2>/dev/null && pwd -P) || real_k=$k
+        if [ "$k" = "$p" ] || [ "$real_k" = "$real_p" ]; then return 0; fi
+        case "$k" in "$p"/*) inside=1 ;; esac
+        case "$real_k" in "$real_p"/*) inside=1 ;; esac
+      done
+    else
+      for k in "${keep[@]}"; do [ "$k" != "$p" ] || return 0; done
+    fi
+    if [ "$inside" = 0 ]; then remove "$p"; return 0; fi
+    for child in "$p"/* "$p"/.[!.]* "$p"/..?*; do
+      if [ -e "$child" ]; then remove_own "$child"; fi
     done
   }
   progress 10 "Stopping $APP_NAME"
@@ -323,19 +346,69 @@ if [ "$UNINSTALL" = 1 ]; then
     if [ "$PKG" = deb ] && deb_installed wallpaper-rotator; then
       sudo_ready
       busy "Removing the package" "$PCT" 70 sudo apt-get remove -y wallpaper-rotator
-      removed="$removed\n    the wallpaper-rotator package"
+      removed="$removed"$'\n'"    the wallpaper-rotator package"
     fi
     remove "$LOCAL_BIN/wallpaper-rotator" "$LOCAL_BIN/wallpaper-rotator.AppImage" \
            "$DESKTOP_FILE" "$ICON_FILE" "$LOCAL_SHARE/wallpaper-rotator"
+    # The app's own folders are where the XDG variables say. Like the app
+    # (the `directories` crate), take only an absolute path from them; empty
+    # or relative means the default.
+    config_home=${XDG_CONFIG_HOME:-} data_home=${XDG_DATA_HOME:-} cache_home=${XDG_CACHE_HOME:-}
+    case "$config_home" in /*) ;; *) config_home="$HOME/.config" ;; esac
+    case "$data_home" in /*) ;; *) data_home="$HOME/.local/share" ;; esac
+    case "$cache_home" in /*) ;; *) cache_home="$HOME/.cache" ;; esac
+    config="${config_home%/}/wallpaperrotator"
+    data="${data_home%/}/wallpaperrotator"
+    cache="${cache_home%/}/wallpaperrotator"
+    # The favorites can be in one of them: the config may say so, and without
+    # a Pictures folder the app keeps them with its data.
+    never=("$data/Wallpaper Favorites")
+    if [ -d "$data/Wallpaper Favorites" ]; then favorites="$data/Wallpaper Favorites"; fi
+    # Take only a path in plain quotes. The app writes a rare one (with both
+    # kinds of quote, say) with escapes: then delete nothing it might be in.
+    if [ -f "$config/config.toml" ]; then
+      set_favorites=$(sed -n -e '/^[[:space:]]*["'"'"']\{0,1\}favorites_dir/!d' \
+        -e 's/^[^=]*=[[:space:]]*"\([^"\]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p;t' \
+        -e "s/^[^=]*=[[:space:]]*'\([^']*\)'[[:space:]]*\(#.*\)\{0,1\}\$/\1/p;t" \
+        -e 's/.*/unreadable/p' "$config/config.toml") || set_favorites=unreadable
+      case "$set_favorites" in
+        unreadable) die "can't tell from $config/config.toml where your favorites are, so the app's cache and settings folders were left alone; delete them yourself" ;;
+        /*) never+=("$set_favorites") favorites=$set_favorites ;;
+      esac
+    fi
     progress 80 "Removing its cache"
-    remove "$HOME/.cache/wallpaperrotator" "$HOME/.cache/dev.dflippojr.wallpaper-rotator" \
-           "$LOCAL_SHARE/dev.dflippojr.wallpaper-rotator"
-    settings="$HOME/.config/wallpaperrotator $LOCAL_SHARE/wallpaperrotator"
+    keep=("${never[@]}" "$config" "$data")
+    if [ "$cache" -ef "$config" ] || [ "$cache" -ef "$data" ]; then
+      # One folder for everything: only the photos in it are cache.
+      remove_own "$cache/images"
+    else
+      remove_own "$cache"
+    fi
+    remove_own "$cache_home/dev.dflippojr.wallpaper-rotator"
+    remove_own "$data_home/dev.dflippojr.wallpaper-rotator"
   fi
   if [ "$PURGE" = 1 ]; then
     progress 90 "Removing settings"
-    # shellcheck disable=SC2086 # Linux lists two folders.
-    if [ "$PLATFORM" = macos ]; then remove "$settings"; else remove $settings; fi
+    if [ "$PLATFORM" = macos ]; then
+      remove "$settings"
+    else
+      keep=("${never[@]}")
+      remove_own "$config"
+      [ "$config" -ef "$data" ] || remove_own "$data"
+    fi
+  fi
+  if [ "$PLATFORM" = linux ]; then
+    # Folders from before a variable was set: not the app's now, so say so.
+    leftover() { # $1 = default folder, $2 = the one in use
+      if [ -e "$1" ] && [ "$1" != "$2" ] && ! [ "$1" -ef "$2" ]; then
+        show "Not removed: $1 (the XDG variables name another folder; delete it if you don't need it)"
+      fi
+    }
+    leftover "$HOME/.cache/wallpaperrotator" "$cache"
+    if [ "$PURGE" = 1 ]; then
+      leftover "$HOME/.config/wallpaperrotator" "$config"
+      leftover "$HOME/.local/share/wallpaperrotator" "$data"
+    fi
   fi
   if [ "$DRY_RUN" = 1 ]; then say "Dry run: nothing was changed."; exit 0; fi
   progress 100 "Done"
@@ -344,12 +417,12 @@ if [ "$UNINSTALL" = 1 ]; then
     show "$TICK $APP_NAME wasn't installed; nothing to remove."
   else
     show "$TICK $APP_NAME is uninstalled."
-    say "Removed:$(printf '%b' "$removed")"
+    say "Removed:$removed"
     if [ "$PURGE" = 0 ]; then
       show "  Your settings stay, in case you reinstall. To remove them too, add --purge."
     fi
   fi
-  show "  Your favorites folder is untouched: ~/Pictures/Wallpaper Favorites"
+  show "  Your favorites folder is untouched: $favorites"
   exit 0
 fi
 

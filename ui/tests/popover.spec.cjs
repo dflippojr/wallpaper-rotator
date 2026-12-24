@@ -153,6 +153,77 @@ test('blank keys preserve saved credentials and no source prevents saving', asyn
   expect(await calls(page, 'save_settings')).toHaveLength(1);
 });
 
+// Issue #112: the browser dropped Save without a word when a field on a hidden
+// tab didn't pass its own checks.
+test('a cache cap that is not a multiple of 10 can be saved from any tab', async ({ page }) => {
+  await page.locator('#btn-settings').click();
+  await page.locator('[data-settings-panel="rotation"]').click();
+  await page.locator('#f-cap').fill('125');
+  await page.locator('[data-settings-panel="sources"]').click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  const saved = await calls(page, 'save_settings');
+  expect(saved).toHaveLength(1);
+  expect(saved[0].args.settings.cache_cap_mb).toBe(125);
+});
+
+test.describe('with a saved cache cap of 25', () => {
+  test.use({ initialState: { ...snapshot, settings: { ...snapshot.settings, cache_cap_mb: 25 } } });
+
+  test('changing only the search saves once and keeps the cap', async ({ page }) => {
+    await page.locator('#btn-settings').click();
+    await page.locator('#f-query').fill('ocean');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    const saved = await calls(page, 'save_settings');
+    expect(saved).toHaveLength(1);
+    expect(saved[0].args.settings).toEqual({ ...snapshot.settings, query: 'ocean', cache_cap_mb: 25 });
+  });
+});
+
+test('a cache cap that cannot be saved opens Rotation and says so', async ({ page }) => {
+  await page.locator('#btn-settings').click();
+  await page.locator('[data-settings-panel="rotation"]').click();
+  await page.locator('#f-cap').fill('20.5');
+  await page.locator('[data-settings-panel="sources"]').click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.locator('#settings-error')).toHaveText('Cache cap must be a whole number of MB.');
+  await expect(page.locator('#f-cap')).toBeVisible();
+  await expect(page.locator('#f-cap')).toBeFocused();
+  await expectFits(page);
+  expect(await calls(page, 'save_settings')).toEqual([]);
+  // Once it is fixed, Save works.
+  await page.locator('#f-cap').fill('21');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  expect((await calls(page, 'save_settings'))[0].args.settings.cache_cap_mb).toBe(21);
+  await expect(page.locator('#view-settings')).toBeHidden();
+});
+
+// The class of bug behind #112: whatever is in the form and whichever tab is
+// open, Save either saves or shows a message.
+test('Save never does nothing, whatever the cache cap and the open tab', async ({ page }) => {
+  // What is typed, and what is saved; null means a message instead.
+  const caps = [['256', 256], ['', 200], ['5', 20], ['-30', 20],
+    ['20.5', null], ['1e', null], ['99999999999999999999', null]];
+  for (const [typed, expected] of caps) {
+    for (const tab of ['sources', 'more', 'keys', 'rotation']) {
+      const what = `"${typed}" from ${tab}`;
+      await page.evaluate(() => { window.recordedCalls = []; });
+      await page.locator('#btn-settings').click();
+      await page.locator('[data-settings-panel="rotation"]').click();
+      await page.locator('#f-cap').fill('');
+      await page.locator('#f-cap').pressSequentially(typed);
+      await page.locator(`[data-settings-panel="${tab}"]`).click();
+      await page.getByRole('button', { name: 'Save', exact: true }).click();
+      const saved = (await calls(page, 'save_settings')).map(call => call.args.settings.cache_cap_mb);
+      expect(saved, what).toEqual(expected === null ? [] : [expected]);
+      if (expected === null) {
+        await expect(page.locator('#settings-error'), what).not.toBeEmpty();
+        await page.locator('#btn-cancel').click();
+      }
+      await expect(page.locator('#view-settings'), what).toBeHidden();
+    }
+  }
+});
+
 async function expectMainView(page) {
   await expect(page.locator('#view-main')).toBeVisible();
   await expect(page.locator('#view-settings')).toBeHidden();
