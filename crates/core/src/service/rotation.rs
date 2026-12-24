@@ -38,6 +38,7 @@ impl Service {
     pub(super) fn rotate_and_prefetch(&mut self, only: Option<usize>) {
         self.busy = true;
         self.publish();
+        let next = self.state.next.clone();
         let result = match only {
             Some(index) => self.rotate_one(index),
             None => self.rotate(),
@@ -48,9 +49,7 @@ impl Service {
             Err(e) => {
                 self.last_failed_fetch = self.now();
                 self.fail(e);
-                // Photos it fetched can wait as the next ones; others go.
-                self.save_state();
-                self.cleanup();
+                self.clean_up_failure(next);
             }
         }
         self.publish();
@@ -58,6 +57,15 @@ impl Service {
             self.prefetch_if_needed();
             self.publish();
         }
+    }
+
+    /// Deletes what a failed rotation or prefetch downloaded, except photos
+    /// that wait as the next ones, which weren't the same `before`.
+    fn clean_up_failure(&mut self, before: Option<Set>) {
+        if self.state.next != before {
+            self.save_state();
+        }
+        self.cleanup();
     }
 
     fn rotate(&mut self) -> Result<()> {
@@ -76,10 +84,10 @@ impl Service {
                 set
             }
         };
-        if let Err(e) = self.place(next.clone(), displays) {
-            self.state.next = Some(next);
-            return Err(e);
-        }
+        // Until it is on screen, it waits as the next one.
+        self.state.next = Some(next.clone());
+        self.place(next.clone(), displays)?;
+        self.state.next = None;
         for photo in &next.photos {
             self.used(photo);
         }
@@ -90,7 +98,8 @@ impl Service {
     }
 
     /// Puts `set` on the desktop and makes it the current one, which is left
-    /// to the caller to save.
+    /// to the caller to save. If that fails, the state is as before, on the
+    /// disk too.
     ///
     /// The app can die at any point, and the next start has to know which
     /// files the desktop may be showing. So the state names the new ones
@@ -102,6 +111,7 @@ impl Service {
         if self.state.current.as_ref() == Some(&set) && self.save_error.is_none() {
             (self.hooks.apply)(&layout)?;
         } else {
+            let next = self.state.next.take_if(|next| *next == set);
             let maybe_shown = self.state.maybe_shown.clone();
             let placed_for = std::mem::take(&mut self.state.placed_for);
             let current = self.state.current.replace(set);
@@ -110,6 +120,9 @@ impl Service {
             let saved = self.state.save(&self.paths.state_file);
             if let Err(e) = saved.and_then(|()| (self.hooks.apply)(&layout)) {
                 self.state.current = current;
+                if next.is_some() {
+                    self.state.next = next;
+                }
                 self.state.placed_for = placed_for;
                 self.state.maybe_shown = maybe_shown;
                 self.save_state();
@@ -267,11 +280,12 @@ impl Service {
             None => {}
         }
         let each = self.each(&displays);
+        let next = self.state.next.clone();
         if each {
             if let Err(e) = self.top_up_next(&displays) {
                 self.last_failed_fetch = self.now();
                 self.log(&format!("prefetch failed: {e:#}"));
-                self.cleanup();
+                self.clean_up_failure(next);
                 return;
             }
         }
@@ -295,7 +309,7 @@ impl Service {
             Err(e) => {
                 self.last_failed_fetch = self.now();
                 self.log(&format!("prefetch failed: {e:#}"));
-                self.cleanup();
+                self.clean_up_failure(next);
             }
         }
     }

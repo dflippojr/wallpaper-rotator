@@ -111,7 +111,7 @@ impl Request {
 }
 
 /// An answer a test makes up itself.
-#[allow(dead_code)] // Used by tests/rough_month.rs only.
+#[allow(dead_code)] // Not used by tests/probe.rs.
 pub enum Reply {
     /// `https://` URLs in the body are rewritten to point at the stub.
     Json(String),
@@ -223,7 +223,7 @@ impl StubApi {
     }
 
     /// Lets `answer` reply to every request from now on.
-    #[allow(dead_code)] // Used by tests/rough_month.rs only.
+    #[allow(dead_code)] // Not used by tests/probe.rs.
     pub fn answer(&self, answer: AnswerFn) {
         self.shared.lock().unwrap().answer = Some(answer);
     }
