@@ -817,6 +817,24 @@ fn a_rate_limited_photo_of_the_day_rests_for_twenty_minutes() {
     assert!(w.api.requests().len() > asked, "20 minutes");
 }
 
+/// Found while writing the rough months (#109): a small source repeats the
+/// photo on screen, and a hotel's sign-in page comes instead of it.
+#[test]
+fn a_bad_download_never_replaces_the_photo_on_screen() {
+    let mut w = World::new(config(&[SourceId::Pexels]), vec![screen("1", 160, 90)]);
+    w.run(Command::Next(None));
+    w.api.answer(Box::new(|request| {
+        (request.route == Route::Image).then(|| Reply::Json("<html>Sign in</html>".into()))
+    }));
+    for _ in 0..6 {
+        w.clock_ahead.fetch_add(30 * 60, Ordering::SeqCst);
+        w.run(Command::Next(None));
+        for file in layout_files(w.applied().last().unwrap()) {
+            image::open(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        }
+    }
+}
+
 /// Found by the rough months (#109): a server that closes the connection
 /// early without having said how long the photo is.
 #[test]
