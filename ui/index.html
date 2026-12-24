@@ -53,7 +53,8 @@
     </footer>
   </main>
 
-  <form id="view-settings" aria-label="Settings" hidden>
+  <!-- novalidate: the browser drops Save silently when a field on a hidden tab doesn't pass; saveSettings checks (#112). -->
+  <form id="view-settings" aria-label="Settings" novalidate hidden>
     <div class="settings-tabs" role="group" aria-label="Settings sections">
       <button type="button" data-settings-panel="sources" aria-pressed="true">Sources</button>
       <button type="button" data-settings-panel="more" aria-pressed="false">More sources</button>
@@ -117,7 +118,7 @@
         </select>
       </label>
       <label>Cache cap (MB)
-        <input id="f-cap" type="number" min="20" step="10">
+        <input id="f-cap" type="number" min="20" step="1">
       </label>
     </div>
     <label class="check"><input id="f-each" type="checkbox"> Different photo on each display</label>

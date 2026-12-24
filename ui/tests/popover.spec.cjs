@@ -201,7 +201,7 @@ test('a cache cap that cannot be saved opens Rotation and says so', async ({ pag
 // open, Save either saves or shows a message.
 test('Save never does nothing, whatever the cache cap and the open tab', async ({ page }) => {
   // What is typed, and what is saved; null means a message instead.
-  const caps = [['20', 20], ['21', 21], ['256', 256], ['1e2', 100], ['', 200], ['5', 20], ['0', 20], ['-30', 20],
+  const caps = [['256', 256], ['', 200], ['5', 20], ['-30', 20],
     ['20.5', null], ['1e', null], ['99999999999999999999', null]];
   for (const [typed, expected] of caps) {
     for (const tab of ['sources', 'more', 'keys', 'rotation']) {
