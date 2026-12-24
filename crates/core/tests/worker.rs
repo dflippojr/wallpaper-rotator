@@ -2514,3 +2514,260 @@ fn recent_photos_are_remembered_across_a_restart_and_damage() {
     assert_eq!(state.hidden, before.hidden);
     assert!(!state.recent.is_empty() && state.recent.len() < before.recent.len());
 }
+
+// ---- Favorites: cut off, sideways, long-named and huge (#113, #110, #114, #116) ----
+
+/// Runs the test called `name` again in a child process under a shell limit,
+/// such as `ulimit -f 40`, with `ROTATOR_LIMITED_HOME` set to `home`.
+#[cfg(target_os = "linux")]
+fn run_limited(name: &str, limit: &str, home: &Path) {
+    let output = std::process::Command::new("bash")
+        .args(["-c", &format!("{limit}; exec \"$0\" \"$@\"")])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env("ROTATOR_LIMITED_HOME", home)
+        .output()
+        .unwrap();
+    // A name that matches no test exits 0, so also require that it ran.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{}: {stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The files in `dir`, hidden ones too.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A file-size limit stands in for a full disk: the copy stops part-way.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_save_that_fails_part_way_leaves_nothing_and_the_next_one_is_whole() {
+    const NAME: &str = "a_save_that_fails_part_way_leaves_nothing_and_the_next_one_is_whole";
+    if let Some(home) = std::env::var_os("ROTATOR_LIMITED_HOME") {
+        let paths = Paths::under(Path::new(&home));
+        let hooks = Hooks {
+            apply: Box::new(|_| Ok(())),
+            displays: Box::new(Vec::new),
+            notify: Box::new(|_| {}),
+        };
+        let mut service = Service::new(paths.clone(), hooks).unwrap();
+        service.handle(Command::Favorite(Some(0)));
+        let snap = service.snapshot();
+        let error = snap.error.expect("the popover shows the error");
+        assert!(error.contains("could not copy the wallpaper"), "{error}");
+        assert_eq!(snap.notice, None);
+        assert_eq!(
+            listing(&paths.default_favorites_dir),
+            Vec::<String>::new(),
+            "left behind by the failed save"
+        );
+        return;
+    }
+
+    let mut w = World::new(config(&[SourceId::Wallhaven]), vec![screen("1", 160, 90)]);
+    w.run(Command::Next(None));
+    let cached = w.state().current.unwrap().photos[0].file.clone();
+    noise(&cached, 400, 300, 7);
+    let photo = fs::read(&cached).unwrap();
+    assert!(photo.len() > 100_000, "must not fit under the limit");
+
+    // In a coverage run the child writes a profile too, which the limit cuts
+    // off: keep it away from the ones that get merged.
+    run_limited(
+        NAME,
+        "export LLVM_PROFILE_FILE=$ROTATOR_LIMITED_HOME/cut.profraw; trap '' XFSZ; ulimit -f 40",
+        w.paths.config_file.parent().unwrap(),
+    );
+
+    // There is room again: the same click makes a complete copy.
+    let snap = w.run(Command::Favorite(Some(0)));
+    assert!(snap.notice.unwrap().starts_with("Saved to"));
+    let saved = listing(&w.favorites_dir());
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let saved = w.favorites_dir().join(&saved[0]);
+    assert_eq!(fs::read(&saved).unwrap(), photo);
+
+    // And once more: already there in full, so it isn't written again.
+    let before = fs::metadata(&saved).unwrap().modified().unwrap();
+    let snap = w.run(Command::Favorite(Some(0)));
+    assert!(snap.notice.unwrap().starts_with("Saved to"));
+    assert_eq!(fs::metadata(&saved).unwrap().modified().unwrap(), before);
+    assert_eq!(fs::read(&saved).unwrap(), photo);
+}
+
+/// The class of bug behind #113: a file written straight to its final name is
+/// left cut off when the write stops part-way. The app writes to a temporary
+/// file, called `part` or `tmp`, and renames it.
+#[test]
+fn files_are_never_written_under_their_final_name() {
+    // Developer tools and a test helper: none of them writes a user's file.
+    const NOT_THE_APP: [&str; 3] = ["probe.rs", "live_sources.rs", "test_support.rs"];
+    let core = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut folders = vec![core.join("src"), core.join("../../app/src")];
+    let mut writes = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            if !name.ends_with(".rs") || NOT_THE_APP.contains(&name) {
+                continue;
+            }
+            let source = fs::read_to_string(&path).unwrap();
+            let app = source.lines().take_while(|l| !l.ends_with("mod tests {"));
+            for (n, line) in app.enumerate() {
+                let at = format!("{}:{}: {}", path.display(), n + 1, line.trim());
+                assert!(!line.contains("fs::copy("), "{at}");
+                for call in ["File::create(", "fs::write("] {
+                    if let Some((_, target)) = line.split_once(call) {
+                        assert!(
+                            target.starts_with("&part)") || target.starts_with("&tmp,"),
+                            "{at}"
+                        );
+                        writes += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        writes >= 4,
+        "found only {writes} writes: is the scan broken?"
+    );
+}
+
+/// `img` as a JPEG whose EXIF data says to show it turned as `orientation`
+/// (1 to 8).
+fn jpeg_with_orientation(img: &RgbImage, orientation: u8) -> Vec<u8> {
+    let mut jpg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 95)
+        .encode_image(img)
+        .unwrap();
+    let mut tiff =
+        b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\0\0\0\0\0\0\0".to_vec();
+    tiff[25] = orientation;
+    let len = (tiff.len() + 2) as u16;
+    let mut file = vec![0xFF, 0xD8, 0xFF, 0xE1, (len >> 8) as u8, len as u8];
+    file.extend_from_slice(&tiff);
+    file.extend_from_slice(&jpg[2..]);
+    file
+}
+
+#[test]
+fn a_favorite_with_an_exif_orientation_is_turned_upright() {
+    let mut w = World::new(config(&[SourceId::Favorites]), vec![screen("1", 160, 90)]);
+    fs::create_dir_all(w.favorites_dir()).unwrap();
+    // Red sky over blue sea, stored upside down with orientation 3 (turn by
+    // 180 degrees).
+    let stored = RgbImage::from_fn(300, 200, |_, y| {
+        if y < 100 {
+            Rgb([0, 0, 250])
+        } else {
+            Rgb([250, 0, 0])
+        }
+    });
+    let original = w.favorites_dir().join("phone.jpg");
+    let bytes = jpeg_with_orientation(&stored, 3);
+    fs::write(&original, &bytes).unwrap();
+
+    w.run(Command::Next(None));
+
+    let shown = w.state().current.unwrap().photos[0].file.clone();
+    let top = *image::open(shown).unwrap().to_rgb8().get_pixel(80, 10);
+    assert!(
+        top[0] > 200 && top[2] < 50,
+        "the red sky should be on top, got {top:?}"
+    );
+    assert_eq!(fs::read(&original).unwrap(), bytes, "the original changed");
+}
+
+/// Makes Wikimedia Commons' picture of the day `title` by `artist`.
+fn potd(w: &World, title: &str, artist: &str) {
+    let image = format!("{}/wikipedia/commons/a/ab/x.jpg", w.api.url());
+    w.api.status(Route::Bing, 500);
+    w.api.reply(
+        Route::Wikimedia,
+        &format!(
+            r#"{{"image": {{"title": "File:{title}",
+            "thumbnail": {{"source": "{image}", "width": 640, "height": 427}},
+            "image": {{"source": "{image}", "width": 400, "height": 300}},
+            "file_page": "https://commons.wikimedia.org/wiki/File:x.jpg",
+            "artist": {{"text": "{artist}"}}, "license": {{"type": "CC BY-SA 4.0"}}}}}}"#
+        ),
+    );
+}
+
+#[test]
+fn a_photo_with_a_long_non_latin_name_can_be_saved_to_favorites() {
+    let mut w = World::new(config(&[SourceId::Daily]), vec![screen("1", 160, 90)]);
+    potd(
+        &w,
+        "Миколаївська церква та дзвіниця Свято-Троїцького монастиря взимку на світанку.jpg",
+        "Олександр Володимирович Константинопольський-Бондаренко молодший",
+    );
+    w.run(Command::Next(None));
+    let snap = w.run(Command::Favorite(Some(0)));
+    assert_eq!(snap.error, None);
+    assert_eq!(listing(&w.favorites_dir()).len(), 1);
+}
+
+#[test]
+fn two_photos_with_the_same_long_start_are_both_saved() {
+    let mut w = World::new(config(&[SourceId::Daily]), vec![screen("1", 160, 90)]);
+    for n in 1..=2 {
+        potd(
+            &w,
+            &format!("Panoramic view of the old harbour and the lighthouse at sunset in late autumn, part {n}.jpg"),
+            "Ann",
+        );
+        w.configure(|c| c.query = n.to_string()); // drops the queue and the prefetch
+        w.run(Command::Next(None));
+        w.run(Command::Favorite(Some(0)));
+        assert_eq!(fs::read_dir(w.favorites_dir()).unwrap().count(), n);
+    }
+}
+
+/// Scaled to cover a 4K display before it is cropped, this strip would take
+/// 2.8 GB. On Linux the rotation runs under a memory limit, so a failure
+/// can't take the computer down.
+#[test]
+fn a_thin_strip_in_favorites_does_not_exhaust_memory() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("ROTATOR_LIMITED_HOME").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        run_limited(
+            "a_thin_strip_in_favorites_does_not_exhaust_memory",
+            "ulimit -c 0; ulimit -v 1500000",
+            home.path(),
+        );
+        return;
+    }
+    let mut w = World::new(
+        config(&[SourceId::Favorites]),
+        vec![screen("1", 3840, 2160)],
+    );
+    w.add_favorites(&["normal.png"]);
+    RgbImage::from_pixel(4000, 20, Rgb([9, 9, 9]))
+        .save(w.favorites_dir().join("strip.png"))
+        .unwrap();
+    w.run(Command::Next(None)); // shows normal.png, then prefetches the strip
+    let next = w.state().next.expect("the strip is prefetched");
+    assert_eq!(next.photos[0].id, "fav-strip.png");
+    assert_eq!(
+        image::image_dimensions(&next.photos[0].file).unwrap(),
+        (3840, 2160)
+    );
+}

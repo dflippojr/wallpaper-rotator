@@ -7,7 +7,7 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 
-use super::{Candidate, Image, SourceId};
+use super::{upright_size, Candidate, Image, SourceId};
 
 const EXTENSIONS: [&str; 3] = ["jpg", "jpeg", "png"];
 
@@ -40,7 +40,7 @@ pub fn batch(dir: &Path) -> Result<Vec<Candidate>> {
             continue;
         };
         // Header only; skip anything that isn't a readable image.
-        let Ok((width, height)) = image::image_dimensions(&path) else {
+        let Ok((width, height)) = upright_size(&path) else {
             continue;
         };
         let (author, link) = credit(stem);
@@ -160,7 +160,7 @@ fn is_link_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::tests::png;
+    use crate::source::tests::{jpeg_with_orientation, png, quarters};
 
     #[test]
     fn lists_images_and_rebuilds_credit() {
@@ -198,6 +198,30 @@ mod tests {
             ]
         );
         assert_eq!(photos[2].author, "sunset");
+    }
+
+    /// Displays are matched by the size a viewer shows, not the stored one.
+    #[test]
+    fn photos_are_queued_at_their_upright_size() {
+        let dir = tempfile::tempdir().unwrap();
+        for orientation in 1..=8 {
+            // Every file is stored as 300x200.
+            let upright = if orientation < 5 {
+                quarters(300, 200)
+            } else {
+                quarters(200, 300)
+            };
+            let file = dir.path().join(format!("{orientation}.jpg"));
+            fs::write(&file, jpeg_with_orientation(&upright, orientation)).unwrap();
+            assert_eq!(image::image_dimensions(&file).unwrap(), (300, 200));
+        }
+        let sizes: Vec<_> = batch(dir.path())
+            .unwrap()
+            .iter()
+            .map(|c| (c.width, c.height))
+            .collect();
+        assert_eq!(sizes[..4], [(300, 200); 4], "orientations 1 to 4");
+        assert_eq!(sizes[4..], [(200, 300); 4], "orientations 5 to 8");
     }
 
     #[test]

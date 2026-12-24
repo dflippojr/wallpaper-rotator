@@ -1,11 +1,12 @@
 //! Copying photos to the favorites folder, and where that folder is.
 
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use super::names::safe_name;
+use super::names::{cut, hashed_id, safe_name};
 use super::Service;
 use crate::config::{Config, Unparseable};
 use crate::paths::Paths;
@@ -36,10 +37,69 @@ pub fn favorites_folder(paths: &Paths) -> Result<PathBuf> {
     fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
     Ok(dir)
 }
-/// The file name "Save to favorites" gives a photo.
+
+/// The most bytes a file name can have on Linux and macOS. Windows counts
+/// UTF-16 units, which are never more than the bytes.
+const MAX_NAME_BYTES: usize = 255;
+/// An ID up to this long is never cut to make room for the author.
+const MAX_ID_BYTES: usize = 128;
+
+/// The file name "Save to favorites" gives a photo. It fits on the disk and
+/// no two IDs of a source share it: an ID that a file name can't hold as it
+/// is gets a hash (#114). Every other photo keeps its [`older_name`], so the
+/// copies people have are still recognised.
 pub(super) fn saved_name(source: SourceId, author: &str, id: &str) -> String {
-    let stem = favorites::stem(source, &safe_name(author), &safe_name(id));
-    format!("{stem}.jpg")
+    let older = older_name(source, author, id);
+    let whole_id = safe_name(id) == id;
+    if whole_id && older.len() <= MAX_NAME_BYTES {
+        return older;
+    }
+    let id = if whole_id && id.len() <= MAX_ID_BYTES {
+        id.to_string()
+    } else {
+        hashed_id(id)
+    };
+    let room = MAX_NAME_BYTES - file_name(source, "", &id).len();
+    file_name(source, cut(&safe_name(author), room), &id)
+}
+
+/// The name for every photo before #114: author and ID were cut at 80
+/// characters, so it could be too long, or the same for two photos.
+pub(super) fn older_name(source: SourceId, author: &str, id: &str) -> String {
+    file_name(source, &safe_name(author), &safe_name(id))
+}
+
+fn file_name(source: SourceId, author: &str, id: &str) -> String {
+    format!("{}.jpg", favorites::stem(source, author, id))
+}
+
+/// Copies `src` to `dest` in one rename, so a copy that fails part-way (the
+/// disk is full, a network folder goes away) leaves nothing behind. The
+/// temporary name isn't an image's, so the favorites source never offers it,
+/// and is short, because `dest`'s may already be as long as the disk allows.
+fn copy_whole(src: &Path, dest: &Path) -> io::Result<()> {
+    let part = dest.with_file_name(format!(".wallpaper-rotator-{}.part", std::process::id()));
+    let mut photo = File::open(src)?;
+    let copied = (|| {
+        let mut out = File::create(&part)?;
+        io::copy(&mut photo, &mut out)?;
+        out.sync_all()?;
+        drop(out);
+        fs::rename(&part, dest)
+    })();
+    if copied.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    copied
+}
+
+/// Whether `saved` holds only the first part of the photo at `cached`: what a
+/// failed save left behind before saves were a rename (#113).
+fn is_cut_off(saved: &Path, cached: &Path) -> bool {
+    let (Ok(saved), Ok(photo)) = (fs::read(saved), fs::read(cached)) else {
+        return false;
+    };
+    saved.len() < photo.len() && photo.starts_with(&saved)
 }
 
 impl Service {
@@ -71,8 +131,8 @@ impl Service {
         let mut saved = Vec::new();
         for photo in photos {
             let dest = dir.join(saved_name(photo.source, &photo.author, &photo.id));
-            if !dest.exists() {
-                fs::copy(&photo.file, &dest).context("could not copy the wallpaper")?;
+            if !dest.exists() || is_cut_off(&dest, &photo.file) {
+                copy_whole(&photo.file, &dest).context("could not copy the wallpaper")?;
             }
             if !saved.contains(&dest) {
                 saved.push(dest);
@@ -88,7 +148,7 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::test_support::service;
+    use crate::service::test_support::{cached, service};
 
     /// Saves `favorites_dir` (or none) as the only change to the defaults.
     fn save_favorites_dir(paths: &Paths, dir: Option<PathBuf>) {
@@ -170,5 +230,149 @@ mod tests {
             message.starts_with(&format!("could not create {}", blocked.display())),
             "{message}"
         );
+    }
+
+    /// Files that versions before #113 left cut off are completed; any other
+    /// file with that name is the user's and stays.
+    #[test]
+    fn saving_again_completes_a_cut_off_file_and_changes_no_other() {
+        let root = tempfile::tempdir().unwrap();
+        let mut svc = service(root.path());
+        let set = cached(&svc, "abc123DEF45");
+        let photo = b"the whole photo";
+        fs::write(&set.photos[0].file, photo).unwrap();
+        svc.state.current = Some(set);
+        let saved = svc.favorites_dir().join("Ann _ Lee - abc123DEF45.jpg");
+        fs::create_dir_all(svc.favorites_dir()).unwrap();
+
+        for (there, after) in [
+            (&b""[..], &photo[..]),
+            (b"the whole", photo),
+            (photo, photo),
+            (b"edited", b"edited"),
+            (b"the whole photo, longer", b"the whole photo, longer"),
+        ] {
+            fs::write(&saved, there).unwrap();
+            assert!(svc.favorite(Some(0)).unwrap().starts_with("Saved to"));
+            assert_eq!(fs::read(&saved).unwrap(), after);
+            assert_eq!(fs::read_dir(svc.favorites_dir()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_save_that_cannot_be_put_in_place_leaves_no_temporary_file() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("photo.jpg");
+        fs::write(&src, b"jpeg").unwrap();
+        let dir = root.path().join("favorites");
+        // A folder with the photo's name: the rename fails.
+        fs::create_dir_all(dir.join("a.jpg").join("sub")).unwrap();
+        assert!(copy_whole(&src, &dir.join("a.jpg")).is_err());
+        // A cached photo that is gone.
+        assert!(copy_whole(&root.path().join("gone.jpg"), &dir.join("b.jpg")).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    /// The longest file name Linux and macOS allow, in bytes.
+    const LONGEST_NAME: usize = 255;
+
+    #[test]
+    fn every_saved_name_fits_on_the_disk_and_reads_back_as_its_source() {
+        // 1- to 4-byte characters.
+        for c in ['x', 'ж', '山', '𠮷'] {
+            for author in [1, 40, 80, 200] {
+                for id in [1, 40, 80, 200] {
+                    for source in SourceId::ALL {
+                        let author = c.to_string().repeat(author);
+                        let id = match source {
+                            SourceId::Daily => format!("commons-{}", c.to_string().repeat(id)),
+                            _ => c.to_string().repeat(id),
+                        };
+                        let name = saved_name(source, &author, &id);
+                        assert!(name.len() <= LONGEST_NAME, "{} bytes: {name}", name.len());
+                        if source == SourceId::Daily {
+                            let read = favorites::saved_photo(&favorites::id_of(&name))
+                                .map(|(source, _)| source);
+                            assert_eq!(read, Some(source), "{name}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Copies saved by earlier versions are still recognised.
+    #[test]
+    fn names_that_were_fine_stay_the_same() {
+        let long_author = "Ann ".repeat(30);
+        for (source, author, id, name) in [
+            (
+                SourceId::Unsplash,
+                "Ann / Lee",
+                "I-B7DT1Sfu8",
+                "Ann _ Lee - I-B7DT1Sfu8.jpg",
+            ),
+            (
+                SourceId::Pexels,
+                "Pixabay",
+                "417074",
+                "Pixabay - pexels-417074.jpg",
+            ),
+            (
+                SourceId::Wallhaven,
+                "Wallhaven",
+                "o3v5kl",
+                "Wallhaven - wallhaven-o3v5kl.jpg",
+            ),
+            (
+                SourceId::Daily,
+                "J Nemchinova/Getty Images",
+                "bing-20261030-Fjord",
+                "J Nemchinova_Getty Images - daily-bing-20261030-Fjord.jpg",
+            ),
+            (
+                SourceId::Daily,
+                "Олена (CC BY-SA 4.0)",
+                "commons-Церква взимку.jpg",
+                "Олена _CC BY-SA 4.0_ - daily-commons-Церква взимку.jpg.jpg",
+            ),
+            (
+                SourceId::Pexels,
+                &long_author,
+                "417074",
+                &format!("{} - pexels-417074.jpg", &long_author[..80]),
+            ),
+        ] {
+            assert_eq!(saved_name(source, author, id), name);
+            let copy = favorites::id_of(name);
+            assert_eq!(favorites::saved_photo(&copy), Some((source, id)), "{name}");
+        }
+    }
+
+    /// The class of bug behind #114, as for cache names (#59): what a safe
+    /// name replaces, trims or cuts must still tell two photos apart.
+    #[test]
+    fn photos_with_different_ids_never_share_a_saved_name() {
+        const LOSSY: [char; 6] = ['(', '[', '_', '/', '.', ' '];
+        let mut endings = vec![String::new()];
+        for _ in 0..3 {
+            endings = endings
+                .iter()
+                .flat_map(|s| LOSSY.iter().map(move |c| format!("{s}{c}")))
+                .chain(endings.iter().cloned())
+                .collect();
+        }
+        endings.sort();
+        endings.dedup();
+        for author in ["Ann", "ж".repeat(200).as_str()] {
+            for start in ["a", "x".repeat(80).as_str(), "山".repeat(80).as_str()] {
+                let mut seen = std::collections::HashSet::new();
+                for ending in &endings {
+                    let id = format!("commons-{start}{ending}");
+                    let name = saved_name(SourceId::Daily, author, &id);
+                    assert!(seen.insert(name), "{id:?} shares a name");
+                }
+            }
+        }
     }
 }
