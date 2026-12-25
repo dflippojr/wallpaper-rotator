@@ -56,7 +56,7 @@ jobs:
       - name: Release scripts on the system macOS Bash
         if: runner.os == 'macOS'
         run: |
-          for script in scripts/smoke-installed.sh scripts/prepare-bundle-cli.sh scripts/test-release-smoke.sh; do
+          for script in scripts/smoke-installed.sh scripts/collect-installers.sh scripts/prepare-bundle-cli.sh scripts/test-release-smoke.sh; do
             /bin/bash -n "$script"
           done
           /bin/bash scripts/test-release-smoke.sh
@@ -196,7 +196,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Lint the shell scripts
-        run: shellcheck -S warning install.sh scripts/build-release.sh scripts/prepare-bundle-cli.sh scripts/smoke-installed.sh scripts/test-release-smoke.sh
+        run: shellcheck -S warning install.sh scripts/build-release.sh scripts/collect-installers.sh scripts/prepare-bundle-cli.sh scripts/smoke-installed.sh scripts/test-release-smoke.sh
       - name: Release smoke regression checks
         run: bash scripts/test-release-smoke.sh
       - name: Dry-run install.sh

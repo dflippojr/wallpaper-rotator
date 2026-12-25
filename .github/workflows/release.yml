@@ -90,16 +90,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: |
-          mkdir dist
-          find "target/${TARGET:+$TARGET/}release/bundle" -type f \
-            \( -name '*.deb' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*-setup.exe' \) \
-            -exec cp {} dist/ \;
-          for f in dist/*\ *; do
-            if [ -e "$f" ]; then mv "$f" "${f// /-}"; fi
-          done
-          test -n "$(ls -A dist)"
-          ls -l dist
+        run: bash scripts/collect-installers.sh "target/${TARGET:+$TARGET/}release/bundle" dist
       - name: Upload to the draft release
         if: github.event_name == 'push'
         shell: bash
