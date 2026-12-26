@@ -130,11 +130,65 @@ check 'release.yml builds with the CLI from scripts/tauri-cli' workflow_agrees
 
 # A second version, written anywhere people or scripts install the CLI from.
 no_other_version() {
-  ! grep -nE 'tauri-apps/cli@|tauri-cli.*--version +["'\'']?[\^~=<>*0-9]' \
+  # 1 is "no match"; 2 is a missing or unreadable file, which proves nothing.
+  local status=0
+  grep -nE 'tauri-apps/cli@|tauri-cli.*--version +["'\'']?[\^~=<>*0-9]' \
     "$root/README.md" "$root/AGENTS.md" "$root/install.sh" "$root/scripts/Dockerfile.build" \
-    "$root/scripts/build-release.sh" "$root/.github/workflows/"*.yml
+    "$root/scripts/build-release.sh" "$root/.github/workflows/"*.yml || status=$?
+  [ "$status" = 1 ]
 }
 check 'no other file writes a Tauri CLI version of its own' no_other_version
+
+# A pull request that changes the CLI version runs the builds and the smoke
+# test by itself. It runs changed code, so no job it starts may write or publish.
+release_yml="$root/.github/workflows/release.yml"
+pull_request_trigger() {
+  local trigger
+  trigger=$(awk '/^ *(#|$)/ { next } /^[^ ]/ { on = ($0 == "on:") } !on { next }
+    /^  [^ ]/ { here = ($0 ~ /^  pull_request/) } here' "$release_yml")
+  [ "$trigger" = '  pull_request:
+    paths: ["scripts/tauri-cli/**"]' ] && return 0
+  printf 'pull request trigger found: %s\n' "${trigger:-none}"
+  return 1
+}
+check 'a pull request that changes the CLI version, and no other, starts release.yml' pull_request_trigger
+
+# A job that writes, uses a secret or changes a release or an issue must ask
+# for a push or the schedule in its own "if", where no "||" can get around it.
+pull_requests_cannot_write() {
+  awk '
+    function finish(  guard, guarded) {
+      if (job == "") return
+      guard = cond
+      while (sub(/\([^()]*\)/, "", guard)) { }
+      gsub(/[ \t]+/, " ", guard)
+      guard = "&&" guard "&&"
+      gsub(/ *&& */, "\\&\\&", guard)
+      guarded = guard !~ /\|\|/ && guard ~ /&&github\.event_name == .(push|schedule).&&/
+      if (risky != "" && !guarded) { print "job " job " can run on a pull request and has: " risky; bad = 1 }
+      if (!guarded) open_jobs = open_jobs " " job
+    }
+    /^ *(#|$)/ { next }
+    /^[^ ]/ { section = $0; in_if = 0 }
+    section ~ /^permissions:/ { top = top $0 "\n" }
+    section != "jobs:" { next }
+    /^  [^ ]/ { finish(); job = $1; sub(/:$/, "", job); cond = ""; risky = ""; in_if = 0; next }
+    /^    [^ ]/ {
+      in_if = 0
+      if ($1 == "if:") { in_if = 1; line = $0; sub(/^ *if: *(>-)?/, "", line); cond = line; next }
+    }
+    in_if { cond = cond " " $0; next }
+    /: *["\x27]?write/ || /permissions:.*write/ || /secrets[.[]/ || /gh (release|issue|api|pr) / {
+      line = $0; sub(/^ */, "", line); risky = risky " [" line "]"
+    }
+    END {
+      finish()
+      if (top != "permissions:\n  contents: read\n") { print "the default permissions are not just contents: read"; bad = 1 }
+      if (open_jobs !~ / build/ || open_jobs !~ / smoke/) { print "build or smoke does not run on a pull request:" open_jobs; bad = 1 }
+      exit bad
+    }' "$release_yml"
+}
+check 'no job of release.yml that a pull request runs can write or publish' pull_requests_cannot_write
 
 # Run the real scripts against a manifest with a made-up version, so a number
 # written into one of them can't pass by being the same as today's.
