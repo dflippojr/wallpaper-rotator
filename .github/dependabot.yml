@@ -1,0 +1,14 @@
+# Proposes new Tauri CLI versions. scripts/tauri-cli/package.json is the one
+# place that names the version, so the pull request changes every build.
+# Before merging it, run the installer smoke test on its branch: see
+# "Tauri CLI version" in README.md.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /scripts/tauri-cli
+    schedule:
+      interval: weekly
+    ignore:
+      # CLI 3 goes with the tauri 3 crates, so it is not a routine update.
+      - dependency-name: "@tauri-apps/cli"
+        update-types: ["version-update:semver-major"]

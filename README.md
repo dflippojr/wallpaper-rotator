@@ -140,7 +140,7 @@ This is what the installer automates. Use it if the installer fails. Tested on U
    ```
 7. Install the Tauri build tool. It compiles from source, which takes a few minutes:
    ```sh
-   cargo install tauri-cli --version "^2" --locked
+   cargo install tauri-cli --version "$(bash scripts/tauri-cli-version.sh)" --locked
    ```
 8. Build the installer package:
    ```sh
@@ -184,7 +184,7 @@ cargo build --release -p wallpaper-rotator
 
 Before opening a PR, run the same checks CI runs: `scripts/check.sh` (or `scripts\check.ps1` on Windows). [AGENTS.md](AGENTS.md) explains how to prove a change works.
 
-For an installable bundle (`.app`/`.dmg`, `.msi`, `.deb`), install the Tauri CLI (`cargo install tauri-cli --version "^2"`) and run `cargo tauri build` inside `app/`.
+For an installable bundle (`.app`/`.dmg`, `.msi`, `.deb`), install the Tauri CLI version named in [`scripts/tauri-cli/package.json`](scripts/tauri-cli/package.json) (in Bash: `cargo install tauri-cli --version "$(bash scripts/tauri-cli-version.sh)" --locked`) and run `cargo tauri build` inside `app/`.
 
 The headless CLI is handy for testing: `cargo run -p rotator-core --bin wallpaper-rotator-cli -- rotate` (also `hide`, `clear-hidden`, `status`, `cleanup`, `displays`, `paths`). `hide` never shows the current photo again and rotates; with a photo on each display, name one with `--display N`. `clear-hidden` empties the list. Use `rotate --dry-run` or `hide --dry-run` to print `would set <layout>` instead of applying the desktop wallpaper; it still fetches photos and updates the state and cache. `ROTATOR_SIZE=320x200` overrides the detected display size. Set `WALLPAPER_ROTATOR_HOME` to a separate root to keep the CLI and tray app's config, state, log, images and default favorites there (`paths` prints all five paths). Don't run `rotate`, `hide` (including dry runs) or `clear-hidden` while the tray app manages the same root.
 
@@ -248,6 +248,16 @@ The standalone smoke scripts are destructive: run them only on a fresh disposabl
 Release builds use `scripts/prepare-bundle-cli.sh` and `app/tauri.bundle.conf.json` to include the CLI as a Tauri sidecar. `scripts/build-release.sh` does both automatically; the normal development configuration does not require a prebuilt sidecar.
 
 `scripts/collect-installers.sh <bundle-dir> <dist-dir>` copies the installers out of Tauri's bundle folder into a new directory. It takes only files directly in a format's folder (such as `appimage/`), because Tauri CLI 2.13 and later keeps build tools that are AppImages themselves in `appimage/tools/`.
+
+### Tauri CLI version
+
+`scripts/tauri-cli/package.json` is the one place that names the Tauri CLI version. The Release workflow installs from it, and `scripts/build-release.sh` (for the Docker image) and `install.sh` read it through `scripts/tauri-cli-version.sh`. `scripts/test-release-smoke.sh` fails when one of them uses anything else. On a Mac, `scripts/build-release.sh macos` runs the `cargo tauri` you have installed, so install that version first.
+
+Dependabot looks for a new 2.x version weekly and opens a pull request that changes that folder. The installer smoke test does not start by itself on a pull request. Before merging, run it on the pull request's branch, which publishes nothing, and wait for all smoke jobs to pass:
+
+```sh
+gh workflow run release.yml --ref <the pull request's branch>
+```
 
 ### Branch ruleset
 

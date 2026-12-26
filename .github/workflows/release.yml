@@ -85,7 +85,10 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           TARGET: ${{ matrix.target }}
-        run: npx --yes @tauri-apps/cli@2 build --config tauri.bundle.conf.json --bundles ${{ matrix.bundles }} ${TARGET:+--target "$TARGET"}
+        # The CLI version is in scripts/tauri-cli/package.json.
+        run: |
+          npm ci --prefix ../scripts/tauri-cli
+          ../scripts/tauri-cli/node_modules/.bin/tauri build --config tauri.bundle.conf.json --bundles ${{ matrix.bundles }} ${TARGET:+--target "$TARGET"}
       - name: Collect the built installers
         shell: bash
         env:

@@ -11,7 +11,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
       -t x86_64-pc-windows-msvc
 ENV PATH=/root/.cargo/bin:$PATH
-RUN cargo install --locked tauri-cli --version "^2" && cargo install --locked cargo-xwin
+# build-release.sh passes the version from scripts/tauri-cli/package.json.
+ARG TAURI_CLI_VERSION
+RUN cargo install --locked tauri-cli --version "${TAURI_CLI_VERSION:?build this image with scripts/build-release.sh}" && cargo install --locked cargo-xwin
 # The AppImage tooling is itself an AppImage; there is no FUSE in a container.
 ENV APPIMAGE_EXTRACT_AND_RUN=1
 WORKDIR /src

@@ -1,0 +1,8 @@
+{
+  "name": "wallpaper-rotator-tauri-cli",
+  "description": "The one place that names the Tauri CLI version. See 'Tauri CLI version' in the README.",
+  "private": true,
+  "dependencies": {
+    "@tauri-apps/cli": "2.13.1"
+  }
+}

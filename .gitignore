@@ -5,6 +5,7 @@
 /dist
 /app/binaries
 /node_modules
+/scripts/tauri-cli/node_modules
 /.verify
 /.pr-body.md
 /.dispatch-task.md
