@@ -238,4 +238,51 @@ check 'install.sh keeps the named version' installer_runs 9.8.7 "$pin" ''
 check 'install.sh stops when the source names no version' installer_runs '' "$scratch/absent" \
   "died: can't tell which Tauri CLI version $scratch/absent needs"
 check 'install.sh --dry-run goes on before the source is there' installer_runs '' "$scratch/absent" '' 1
+
+# On a Mac the build uses the installed CLI, so it must be the named version.
+# uname, rustup, the preparer and the finished .dmg are stand-ins.
+mac="$scratch/mac"
+mkdir -p "$mac/app" "$mac/bin" "$mac/target/universal-apple-darwin/release/bundle/dmg"
+cp -R "$pin/scripts" "$mac/"
+cp "$pin/bin/cargo" "$mac/bin/"
+cp "$pin/bin/cargo" "$mac/bin/rustup"
+printf '#!/usr/bin/env bash\necho Darwin\n' > "$mac/bin/uname"
+printf 'echo "prepare $*" >> "$MOCK_LOG"\n' > "$mac/scripts/prepare-bundle-cli.sh"
+printf 'mock\n' > "$mac/target/universal-apple-darwin/release/bundle/dmg/mock.dmg"
+chmod +x "$mac/bin/uname"
+mac_build() { # $1 = the installed version
+  : > "$scratch/mac.log"
+  PATH="$mac/bin:$PATH" MOCK_LOG="$scratch/mac.log" MOCK_INSTALLED=$1 \
+    bash "$mac/scripts/build-release.sh" macos > "$scratch/mac.txt" 2>&1
+}
+mac_stops() { # $1 = the installed version; nothing may be installed or built
+  local result=0
+  mac_build "$1" || result=$?
+  [ "$result" = 1 ] && [ ! -s "$scratch/mac.log" ] \
+    && grep -qF 'cargo install --locked tauri-cli --version 9.8.7' "$scratch/mac.txt" && return 0
+  cat "$scratch/mac.txt" "$scratch/mac.log"
+  return 1
+}
+mac_builds() {
+  mac_build 9.8.7 && grep -q '^cargo tauri build .*--bundles dmg ' "$scratch/mac.log" \
+    && [ -s "$mac/dist/mock.dmg" ] && return 0
+  cat "$scratch/mac.txt" "$scratch/mac.log"
+  return 1
+}
+check 'build-release.sh macos stops when there is no Tauri CLI' mac_stops ''
+check 'build-release.sh macos stops on an older Tauri CLI' mac_stops 9.8.6
+check 'build-release.sh macos stops on a newer Tauri CLI' mac_stops 9.8.70
+check 'build-release.sh macos builds with the named version' mac_builds
+
+# The image's other build tool (#134). Only the Dockerfile names its version.
+xwin_pinned() {
+  local installs
+  installs=$(grep -v '^ *#' "$root/scripts/Dockerfile.build" | grep -F cargo-xwin) || installs=""
+  [ "$(printf '%s\n' "$installs" | wc -l)" -eq 1 ] \
+    && printf '%s\n' "$installs" \
+      | grep -qE '^RUN cargo install --locked cargo-xwin --version [0-9]+\.[0-9]+\.[0-9]+$' && return 0
+  printf 'cargo-xwin install found: %s\n' "${installs:-none}"
+  return 1
+}
+check 'the build image installs one exact cargo-xwin version' xwin_pinned
 [ "$failures" = 0 ]
