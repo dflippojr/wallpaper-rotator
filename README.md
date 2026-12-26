@@ -251,9 +251,15 @@ Release builds use `scripts/prepare-bundle-cli.sh` and `app/tauri.bundle.conf.js
 
 ### Tauri CLI version
 
-`scripts/tauri-cli/package.json` is the one place that names the Tauri CLI version. The Release workflow installs from it, and `scripts/build-release.sh` (for the Docker image) and `install.sh` read it through `scripts/tauri-cli-version.sh`. `scripts/test-release-smoke.sh` fails when one of them uses anything else. On a Mac, `scripts/build-release.sh macos` runs the `cargo tauri` you have installed, so install that version first.
+`scripts/tauri-cli/package.json` is the one place that names the Tauri CLI version. The Release workflow installs from it, and `scripts/build-release.sh` (for the Docker image) and `install.sh` read it through `scripts/tauri-cli-version.sh`. `scripts/test-release-smoke.sh` fails when one of them uses anything else. On a Mac, `scripts/build-release.sh macos` runs the `cargo tauri` you have installed. It stops and prints the install command when that is another version or missing.
 
 Dependabot looks for a new 2.x version weekly and opens a pull request that changes that folder. A pull request that changes the folder starts the **Release** workflow, which builds the installers and runs the installer smoke test on all three OSes, with a read-only token and without publishing. It isn't a required check, so wait for its smoke jobs to pass before merging.
+
+### cargo-xwin version
+
+`scripts/build-release.sh windows` cross-builds with `cargo-xwin`. Its version is written only in `scripts/Dockerfile.build`. The **Release** workflow builds on Windows itself and doesn't use it.
+
+Dependabot doesn't see this version, because it doesn't read `cargo install` lines in a Dockerfile, so nothing announces a new one. Before you build the Windows installer by hand, compare it with the newest on [crates.io](https://crates.io/crates/cargo-xwin) (`cargo search cargo-xwin --limit 1`). To move to a new version, change that line and run `scripts/build-release.sh windows`.
 
 ### Branch ruleset
 

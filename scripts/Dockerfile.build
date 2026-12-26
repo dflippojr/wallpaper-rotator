@@ -11,9 +11,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
       -t x86_64-pc-windows-msvc
 ENV PATH=/root/.cargo/bin:$PATH
+# Dependabot doesn't see this version: see "cargo-xwin version" in README.md.
+RUN cargo install --locked cargo-xwin --version 0.25.0
 # build-release.sh passes the version from scripts/tauri-cli/package.json.
 ARG TAURI_CLI_VERSION
-RUN cargo install --locked tauri-cli --version "${TAURI_CLI_VERSION:?build this image with scripts/build-release.sh}" && cargo install --locked cargo-xwin
+RUN cargo install --locked tauri-cli --version "${TAURI_CLI_VERSION:?build this image with scripts/build-release.sh}"
 # The AppImage tooling is itself an AppImage; there is no FUSE in a container.
 ENV APPIMAGE_EXTRACT_AND_RUN=1
 WORKDIR /src
