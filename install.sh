@@ -509,19 +509,27 @@ if [ "$FROM_SOURCE" = 1 ]; then
       export PATH="$HOME/.cargo/bin:$PATH"
     fi
   fi
-
-  # macOS needs Tauri's bundler for the .app; Linux installs the binary
-  # directly, so it skips compiling the Tauri build tool (minutes).
-  if [ "$PLATFORM" = macos ]; then
-    if have cargo && cargo tauri --version 2>/dev/null | grep -q ' 2\.'; then
-      ok "Tauri CLI ($(cargo tauri --version | awk '{print $2}'))"
-    else
-      miss "Tauri CLI 2"
-      busy "Installing the Tauri build tool" "$PCT" $((PCT + 10)) \
-        cargo install --locked tauri-cli --version "^2"
-    fi
-  fi
 fi
+
+# install_tauri_cli SOURCE: installs the Tauri CLI version that the source
+# folder names, unless exactly that version is installed.
+install_tauri_cli() {
+  local want installed
+  want=$(bash "$1/scripts/tauri-cli-version.sh" 2>/dev/null) || want=""
+  if [ -z "$want" ]; then
+    [ "$DRY_RUN" = 1 ] || die "can't tell which Tauri CLI version $1 needs"
+    note "would install the Tauri CLI version named in the source, if it is missing"
+    return 0
+  fi
+  installed=$(cargo tauri --version 2>/dev/null | awk '{print $2}') || installed=""
+  if [ "$installed" = "$want" ]; then
+    ok "Tauri CLI ($want)"
+  else
+    miss "Tauri CLI $want${installed:+ (found $installed)}"
+    busy "Installing the Tauri build tool" 25 30 \
+      cargo install --locked tauri-cli --version "$want"
+  fi
+}
 
 # --------------------------------------------------------------- versions --
 
@@ -722,6 +730,9 @@ else
     run git clone "https://github.com/$REPO.git" "$src"
   fi
   if [ "$PLATFORM" = macos ]; then
+    # macOS needs Tauri's bundler for the .app; Linux installs the binary
+    # directly, so it skips compiling the Tauri build tool (minutes).
+    install_tauri_cli "$src"
     busy "Building, which takes several minutes" 30 85 \
       sh -c "cd '$src/app' && cargo tauri build --bundles app"
     install_macos_app "$src/target/release/bundle/macos/$APP_NAME.app"

@@ -13,7 +13,9 @@ root=$(pwd)
 mkdir -p dist
 
 in_docker() {
-  docker build -t wallpaper-rotator-build -f scripts/Dockerfile.build scripts
+  local cli_version
+  cli_version=$(bash scripts/tauri-cli-version.sh)
+  docker build --build-arg "TAURI_CLI_VERSION=$cli_version" -t wallpaper-rotator-build -f scripts/Dockerfile.build scripts
   # Build from a copy so the host's target/ and line endings don't matter.
   MSYS_NO_PATHCONV=1 docker run --rm \
     -v "$root:/repo:ro" -v "$root/dist:/dist" \
