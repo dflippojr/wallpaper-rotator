@@ -261,6 +261,12 @@ Dependabot looks for a new 2.x version weekly and opens a pull request that chan
 
 Dependabot doesn't see this version, because it doesn't read `cargo install` lines in a Dockerfile, so nothing announces a new one. Before you build the Windows installer by hand, compare it with the newest on [crates.io](https://crates.io/crates/cargo-xwin) (`cargo search cargo-xwin --limit 1`). To move to a new version, change that line and run `scripts/build-release.sh windows`.
 
+### Rust version in the build image
+
+`scripts/build-release.sh linux` and `windows` build with the Rust in the Docker image. Its version is written only in `scripts/Dockerfile.build`, and `scripts/test-release-smoke.sh` fails when that isn't one exact version. The **Release** workflow doesn't use it: it installs the newest stable Rust each time it runs, so the two are the same only until the next Rust release.
+
+Dependabot doesn't see this version either. Before you build an installer by hand, compare it with the newest stable on the [Rust blog](https://blog.rust-lang.org/releases/). To move to a new version, change it in that file and run `scripts/build-release.sh linux` and `scripts/build-release.sh windows`: the first build with a new version also compiles `cargo-xwin` and the Tauri CLI with it.
+
 ### Branch ruleset
 
 The ruleset for `main` requires a pull request and the status checks `gate` (from `ci.yml`) and `gate-guard`, both from GitHub Actions. `gate-guard` is the check run that `.github/workflows/gate-guard-target.yml` posts from `main` under `pull_request_target`. A pull request can't rewrite it, and it counts the owner's `gate-change-approved` label only when the label was applied after the newest push.

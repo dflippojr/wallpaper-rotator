@@ -8,8 +8,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev \
       nsis lld llvm clang \
     && rm -rf /var/lib/apt/lists/*
+# Nothing announces a new version: see "Rust version in the build image" in README.md.
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
-      -t x86_64-pc-windows-msvc
+      --default-toolchain 1.101.0 -t x86_64-pc-windows-msvc
 ENV PATH=/root/.cargo/bin:$PATH
 # Dependabot doesn't see this version: see "cargo-xwin version" in README.md.
 RUN cargo install --locked cargo-xwin --version 0.25.0
