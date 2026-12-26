@@ -285,4 +285,21 @@ xwin_pinned() {
   return 1
 }
 check 'the build image installs one exact cargo-xwin version' xwin_pinned
+
+# The image's Rust (#137). Nothing else in the Dockerfile may choose a toolchain.
+rust_pinned() { # $1 = the Dockerfile
+  local lines installs others
+  # Drop comments, then join continued lines.
+  lines=$(sed '/^ *#/d' "$1" | sed -e ':a' -e '/\\$/{N;s/\\\n/ /;ba' -e '}')
+  installs=$(printf '%s\n' "$lines" | grep -F sh.rustup.rs) || installs=""
+  others=$(printf '%s\n' "$lines" \
+    | grep -E 'rustup +(update|default|override|toolchain)|RUSTUP_TOOLCHAIN|rust-toolchain|(cargo|rustc) +\+') || others=""
+  [ "$(printf '%s\n' "$installs" | wc -l)" -eq 1 ] && [ -z "$others" ] \
+    && [ "$(printf '%s\n' "$installs" | grep -o -e '--default-toolchain' | wc -l)" -eq 1 ] \
+    && printf '%s\n' "$installs" \
+      | grep -qE ' --default-toolchain [0-9]+\.[0-9]+\.[0-9]+( |$)' && return 0
+  printf 'Rust install found: %s\n' "${installs:-none}" ${others:+"$others"}
+  return 1
+}
+check 'the build image installs one exact Rust version' rust_pinned "$root/scripts/Dockerfile.build"
 [ "$failures" = 0 ]
