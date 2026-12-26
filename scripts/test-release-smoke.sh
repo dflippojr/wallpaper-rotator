@@ -97,4 +97,91 @@ check_asset "$scratch/dist-two-appimages" '*.AppImage' none
 rm "$bundle/appimage/"*.AppImage
 collect dist-no-appimage
 check_asset "$scratch/dist-no-appimage" '*.AppImage' none
+
+# One Tauri CLI version (#132): scripts/tauri-cli/package.json names it, and
+# the release workflow, the build image and install.sh take it from there.
+check() { # $1 = what must hold, then the command that proves it
+  local what=$1
+  shift
+  if "$@"; then
+    printf 'PASS: %s\n' "$what"
+  else
+    printf 'FAIL: %s\n' "$what"
+    failures=$((failures + 1))
+  fi
+}
+pinned=$(bash "$root/scripts/tauri-cli-version.sh" 2> /dev/null) || pinned=""
+check "scripts/tauri-cli/package.json names one exact version (${pinned:-none})" test -n "$pinned"
+
+lock_agrees() {
+  local lock="$root/scripts/tauri-cli/package-lock.json"
+  [ -f "$lock" ] && grep -qF "\"@tauri-apps/cli\": \"$pinned\"" "$lock" \
+    && grep -qF "/@tauri-apps/cli/-/cli-$pinned.tgz\"" "$lock"
+}
+check 'its package-lock.json holds the same version' lock_agrees
+
+# The release workflow installs from that lock file and runs that copy.
+workflow_agrees() {
+  local workflow="$root/.github/workflows/release.yml"
+  grep -qF 'npm ci --prefix ../scripts/tauri-cli' "$workflow" \
+    && grep -qF '../scripts/tauri-cli/node_modules/.bin/tauri build ' "$workflow"
+}
+check 'release.yml builds with the CLI from scripts/tauri-cli' workflow_agrees
+
+# A second version, written anywhere people or scripts install the CLI from.
+no_other_version() {
+  ! grep -nE 'tauri-apps/cli@|tauri-cli.*--version +["'\'']?[\^~=<>*0-9]' \
+    "$root/README.md" "$root/AGENTS.md" "$root/install.sh" "$root/scripts/Dockerfile.build" \
+    "$root/scripts/build-release.sh" "$root/.github/workflows/"*.yml
+}
+check 'no other file writes a Tauri CLI version of its own' no_other_version
+
+# Run the real scripts against a manifest with a made-up version, so a number
+# written into one of them can't pass by being the same as today's.
+pin="$scratch/pin"
+mkdir -p "$pin/scripts/tauri-cli" "$pin/bin"
+cp "$root/scripts/build-release.sh" "$root/scripts/Dockerfile.build" "$pin/scripts/"
+cp "$root/scripts/tauri-cli-version.sh" "$pin/scripts/" 2> /dev/null || true
+printf '{\n  "dependencies": {\n    "@tauri-apps/cli": "9.8.7"\n  }\n}\n' > "$pin/scripts/tauri-cli/package.json"
+for tool in docker cargo; do
+  cat > "$pin/bin/$tool" <<'MOCK'
+#!/usr/bin/env bash
+if [ "${0##*/} $*" = 'cargo tauri --version' ]; then
+  [ -n "$MOCK_INSTALLED" ] || exit 101
+  echo "tauri-cli $MOCK_INSTALLED"
+else
+  echo "${0##*/} $*" >> "$MOCK_LOG"
+fi
+MOCK
+  chmod +x "$pin/bin/$tool"
+done
+image_agrees() {
+  : > "$scratch/docker.log"
+  PATH="$pin/bin:$PATH" MOCK_LOG="$scratch/docker.log" bash "$pin/scripts/build-release.sh" linux > /dev/null \
+    && grep -q '^docker build .*--build-arg TAURI_CLI_VERSION=9\.8\.7 ' "$scratch/docker.log" \
+    && grep -q '^ARG TAURI_CLI_VERSION$' "$pin/scripts/Dockerfile.build" \
+    && grep -q 'cargo install --locked tauri-cli --version "${TAURI_CLI_VERSION' "$pin/scripts/Dockerfile.build"
+}
+check 'build-release.sh builds the image with the named version' image_agrees
+
+sed -n '/^install_tauri_cli() {/,/^}$/p' "$root/install.sh" > "$scratch/install-cli.sh"
+installer_runs() { # $1 = the installed version, $2 = source folder, $3 = the cargo call it must make
+  : > "$scratch/cargo.log"
+  PATH="$pin/bin:$PATH" MOCK_LOG="$scratch/cargo.log" MOCK_INSTALLED=$1 DRY_RUN=${4:-0} bash -c '
+    set -euo pipefail
+    ok() { :; }; miss() { :; }; note() { :; }
+    die() { echo "died: $*" >> "$MOCK_LOG"; exit 1; }
+    busy() { shift 3; "$@"; }
+    source "$1"; install_tauri_cli "$2"' _ "$scratch/install-cli.sh" "$2" 2> /dev/null || true
+  if [ -s "$scratch/install-cli.sh" ] && [ "$(cat "$scratch/cargo.log")" = "$3" ]; then return 0; fi
+  cat "$scratch/cargo.log"
+  return 1
+}
+install_call='cargo install --locked tauri-cli --version 9.8.7'
+check 'install.sh installs the named version when there is none' installer_runs '' "$pin" "$install_call"
+check 'install.sh replaces another 2.x version' installer_runs 2.12.6 "$pin" "$install_call"
+check 'install.sh keeps the named version' installer_runs 9.8.7 "$pin" ''
+check 'install.sh stops when the source names no version' installer_runs '' "$scratch/absent" \
+  "died: can't tell which Tauri CLI version $scratch/absent needs"
+check 'install.sh --dry-run goes on before the source is there' installer_runs '' "$scratch/absent" '' 1
 [ "$failures" = 0 ]
