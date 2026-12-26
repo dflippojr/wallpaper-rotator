@@ -1,6 +1,6 @@
 # Proposes new Tauri CLI versions. scripts/tauri-cli/package.json is the one
 # place that names the version, so the pull request changes every build.
-# Before merging it, run the installer smoke test on its branch: see
+# That starts the installer smoke test (release.yml) on the pull request: see
 # "Tauri CLI version" in README.md.
 version: 2
 updates:

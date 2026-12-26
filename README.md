@@ -231,7 +231,7 @@ The installers fetch the files attached to the latest GitHub release. To publish
    ```sh
    git tag v0.3.0 && git push origin v0.3.0
    ```
-   The **Release** workflow checks that the tag matches the version, then builds and uploads the installers:
+   The **Release** workflow checks that the tag matches the version, then builds all the installers and uploads them to a draft release:
    - the `.deb` and AppImage on Ubuntu 22.04, so they run on 22.04 and later
    - an arm64 `.deb`
    - a universal `.dmg`
@@ -241,7 +241,7 @@ The installers fetch the files attached to the latest GitHub release. To publish
 
 To build the installers by hand instead, use `scripts/build-release.sh linux|windows|macos`. Linux and Windows build in Docker (Windows is cross-built, so no MSVC is needed); the macOS build runs on a Mac. Then publish with `gh release create vX.Y.Z dist/*`.
 
-The same **Release** workflow builds fresh installers weekly from `main` and on manual dispatch without publishing. A weekly failure opens or updates a `bug` issue with the run link. To prove the failure gate on a development branch, temporarily commit a failing smoke assertion, dispatch the workflow and confirm that `publish` is skipped; then revert that commit and dispatch again to confirm all smoke legs pass. The smoke job timeout is 15 minutes per OS.
+The same **Release** workflow builds fresh installers weekly from `main` and on manual dispatch without publishing. A weekly failure opens or updates a `bug` issue with the run link. To prove the failure gate on a development branch, temporarily commit a failing smoke assertion, dispatch the workflow and confirm that `passed-without-publishing` is skipped; then revert that commit and dispatch again to confirm all smoke legs pass. The smoke job timeout is 15 minutes per OS.
 
 The standalone smoke scripts are destructive: run them only on a fresh disposable VM. They refuse machines outside hosted runners unless `SMOKE_DISPOSABLE=1` is explicitly set. Never run them on your desktop or the owner's MacBook. On Linux run `xvfb-run -a dbus-run-session -- bash scripts/smoke-installed.sh dist`; on a disposable Mac run `bash scripts/smoke-installed.sh dist`; on Windows use `powershell -ExecutionPolicy Bypass -File scripts/smoke-installed.ps1 -Assets dist`. The machine needs no API keys and must have no existing app/config. The default favorites path must stay absent; existing favorites are never purged. A fresh no-key startup may produce no application log, which the evidence records explicitly.
 
@@ -253,11 +253,7 @@ Release builds use `scripts/prepare-bundle-cli.sh` and `app/tauri.bundle.conf.js
 
 `scripts/tauri-cli/package.json` is the one place that names the Tauri CLI version. The Release workflow installs from it, and `scripts/build-release.sh` (for the Docker image) and `install.sh` read it through `scripts/tauri-cli-version.sh`. `scripts/test-release-smoke.sh` fails when one of them uses anything else. On a Mac, `scripts/build-release.sh macos` runs the `cargo tauri` you have installed, so install that version first.
 
-Dependabot looks for a new 2.x version weekly and opens a pull request that changes that folder. The installer smoke test does not start by itself on a pull request. Before merging, run it on the pull request's branch, which publishes nothing, and wait for all smoke jobs to pass:
-
-```sh
-gh workflow run release.yml --ref <the pull request's branch>
-```
+Dependabot looks for a new 2.x version weekly and opens a pull request that changes that folder. A pull request that changes the folder starts the **Release** workflow, which builds the installers and runs the installer smoke test on all three OSes, with a read-only token and without publishing. It isn't a required check, so wait for its smoke jobs to pass before merging.
 
 ### Branch ruleset
 

@@ -2,12 +2,17 @@ name: Release
 
 # Tags publish only after every build and installed-app smoke succeeds.
 # Weekly/manual runs build the selected main/ref afresh and never publish.
+# A pull request that changes the Tauri CLI version does the same. It runs
+# changed code, so every job with a write token runs only on a push (a tag) or
+# the schedule; scripts/test-release-smoke.sh checks that.
 on:
   push:
     tags: ["v*"]
   schedule:
     - cron: "19 8 * * 1"
   workflow_dispatch:
+  pull_request:
+    paths: ["scripts/tauri-cli/**"]
 
 permissions:
   contents: read
@@ -41,8 +46,6 @@ jobs:
     if: >-
       always() && !cancelled() &&
       (needs.create.result == 'success' || needs.create.result == 'skipped')
-    permissions:
-      contents: write
     name: build (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -94,20 +97,6 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: bash scripts/collect-installers.sh "target/${TARGET:+$TARGET/}release/bundle" dist
-      - name: Upload to the draft release
-        if: github.event_name == 'push'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-          # Read draft assets with this job's existing push access. Smoke stays
-          # read-only and receives only bytes downloaded from the draft.
-          mkdir draft-assets
-          for asset in dist/*; do
-            gh release download "$GITHUB_REF_NAME" --dir draft-assets --pattern "$(basename "$asset")"
-          done
-          cp draft-assets/* dist/
       - name: Keep the exact installers for fresh smoke runners
         uses: actions/upload-artifact@v4
         with:
@@ -116,11 +105,41 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  smoke:
+  # Apart from build, so that a pull request's build holds no write token.
+  draft:
     needs: build
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    if: github.event_name == 'push'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download the built installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: installers-*
+          merge-multiple: true
+          path: dist
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          # Read the draft assets back with this job's push access. Smoke stays
+          # read-only and tests the artifacts, so they must be the same bytes.
+          mkdir draft-assets
+          for asset in dist/*; do
+            gh release download "$GITHUB_REF_NAME" --dir draft-assets --pattern "$(basename "$asset")"
+            cmp "$asset" "draft-assets/$(basename "$asset")"
+          done
+
+  smoke:
+    needs: [build, draft]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (github.event_name != 'push' || needs.draft.result == 'success')
     name: smoke (${{ matrix.os }})
-    # A fresh runner installs the exact assets uploaded by build, not its target/ tree.
+    # A fresh runner installs the exact assets kept by build, not its target/ tree.
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -186,19 +205,28 @@ jobs:
 
   publish:
     needs: [build, smoke]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.smoke.result == 'success' }}
+    if: >-
+      github.event_name == 'push' && !cancelled() &&
+      needs.build.result == 'success' && needs.smoke.result == 'success'
     permissions:
       contents: write
     runs-on: ubuntu-24.04
     steps:
       - name: Publish the release
-        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+  # Takes the place of publish when nothing is released.
+  passed-without-publishing:
+    needs: [build, smoke]
+    if: >-
+      github.event_name != 'push' && !cancelled() &&
+      needs.build.result == 'success' && needs.smoke.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
       - name: Non-publishing gate proof
-        if: github.event_name != 'push'
-        run: echo 'All builds and smoke legs passed. This weekly/manual run does not publish.' >> "$GITHUB_STEP_SUMMARY"
+        run: echo 'All builds and smoke legs passed. Only a tag publishes, so this run did not.' >> "$GITHUB_STEP_SUMMARY"
 
   report-scheduled-failure:
     needs: [build, smoke]
