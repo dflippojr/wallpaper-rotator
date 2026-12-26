@@ -46,6 +46,13 @@ case "${1:-}" in
     ;;
   macos)
     [ "$(uname -s)" = Darwin ] || { echo "macOS builds must run on a Mac" >&2; exit 1; }
+    wanted=$(bash scripts/tauri-cli-version.sh)
+    installed=$(cargo tauri --version 2>/dev/null | awk '{print $2}') || installed=""
+    if [ "$installed" != "$wanted" ]; then
+      echo "error: this build needs Tauri CLI $wanted, found ${installed:-none}. Install it with:" >&2
+      echo "  cargo install --locked tauri-cli --version $wanted" >&2
+      exit 1
+    fi
     # CI=true skips the Finder AppleScript that lays out the disk image
     # window, which would otherwise ask for automation permission.
     rustup target add aarch64-apple-darwin x86_64-apple-darwin
